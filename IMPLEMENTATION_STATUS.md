@@ -4,7 +4,7 @@
 
 ### Core CLI Structure
 - **Version reporting:** `internal/version` holds the single version string shared
-  by the CLI and the GUI; `--version` prints `convimgcpc version 1.3.1`, and the
+  by the CLI and the GUI; `--version` prints `convimgcpc version 1.3.2`, and the
   verbose banner and the GUI title label read the same constant
 - **Cobra-based CLI framework** with proper command structure
 - **Five main commands implemented:**
@@ -126,8 +126,11 @@
 - **PKSL/PKUL round-trip:** the column-major payload is scattered back with the
   geometry its length names — 16000 bytes for a standard 80x200 screen, 12288 for
   an underscan 64x192 one — and the embedded ModePal is re-written at `&17D0`. A
-  `PKUL` payload of 16000 bytes, the underscan image padded inside the standard
-  frame this tool wrote before 1.3.0, is refused with a message that says to
+  payload that carries up to one LZW string (256 bytes) past the screen it packs is
+  read as that screen with a warning naming the dropped bytes, and `pack` drops the
+  same tail before compressing. A `PKUL` payload of 16000 bytes, the underscan
+  image padded inside the standard frame this tool wrote before 1.3.0 (3712 bytes
+  past the 12288 a 64x192 screen holds), is refused with a message that says to
   re-pack the raw screen
 - **Rejects raw (uncompressed) SCR input** in auto-detect with a non-zero exit
 - **Rejects unrecognized data**: LZW output that is not a recognized CPC screen

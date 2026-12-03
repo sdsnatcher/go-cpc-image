@@ -14,7 +14,7 @@ This creates the `cpc-image` executable in the project root.
 
 ## Global flags
 
-- `--version` - print the release version (`convimgcpc version 1.3.1`) and exit
+- `--version` - print the release version (`convimgcpc version 1.3.2`) and exit
 - `-v, --verbose` - print a banner naming the version and the details of every step
 
 ## Commands
@@ -329,10 +329,16 @@ screen, 12288 for an underscan 64x192 one — so it is scattered back with that
 geometry and the embedded ModePal is re-written at `&17D0`, making the restored
 `.SCR` self-describing (`&3FD0` bytes for a standard screen, `&3E00` for an
 underscan one). `PKVL` / `PKVP` (overscan) and the other variants emit the payload
-as it is. A `PKUL` payload of 16000 bytes — an underscan image padded inside the
-standard frame, the layout this tool wrote before 1.3.0 — is **refused** with a
-message that names it; re-pack the screen from its raw `.SCR` to get the 64x192
-payload.
+as it is. A payload that carries a few bytes **past** the screen it packs — the
+tail of the last match the encoder emitted, up to one LZW string (256 bytes), which
+the corpus holds from 1 to 253 bytes of — is read as that screen, with a warning
+naming how many bytes were dropped: they sit after the last byte the screen
+addresses, so the picture is unaffected. `pack` drops the same tail before it
+compresses, so a file this tool writes reads back without needing the trim. A
+`PKUL` payload of 16000 bytes — an underscan image padded inside the standard
+frame, the layout this tool wrote before 1.3.0, 3712 bytes past the 12288 a
+64x192 screen holds — is **refused** with a message that names it; re-pack the
+screen from its raw `.SCR` to get the 64x192 payload.
 
 **Rejecting raw (uncompressed) SCR input:** in auto-detect mode, `unpack` refuses
 to operate on a raw (already-uncompressed) CPC screen dump: a valid AMSDOS header

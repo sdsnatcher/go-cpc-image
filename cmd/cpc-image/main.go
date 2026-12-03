@@ -738,6 +738,13 @@ func runPack(cmd *cobra.Command, args []string) error {
 		if pksColumnMajorPayload(variant) {
 			cols, lines := pksColumnMajorScreen(variant)
 			packInput = cpc.ScreenToColumnMajor(packInput, cols, lines)
+		} else if trimmed, dropped := pksTrimPayload(variant, packInput); dropped > 0 {
+			// Normalise what a dump variant writes: a payload longer than the
+			// screen the variant names carries a tail nothing renders (see
+			// pksPayloadSlack), and packing it would make the file need the same
+			// trim on the way back. Drop it here and say so.
+			packInput = trimmed
+			fmt.Fprintln(cmd.ErrOrStderr(), pksTrimNote(variant, dropped))
 		}
 		packedInputSize = len(packInput)
 
@@ -947,6 +954,16 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 		if verbose && header != nil {
 			fmt.Printf("PKS variant: %s, CPC Plus: %v, Overscan: %v\n",
 				pksVariantName(header.Variant), header.CpcPlus, header.Overscan)
+		}
+		// The payload may carry the tail of the encoder's last match past the
+		// picture (see pksPayloadSlack): drop it, saying so, so what is written —
+		// or scattered back and written — is the screen itself.
+		if header != nil {
+			trimmed, dropped := pksTrimPayload(header.Variant, depacked[:outputSize])
+			if note := pksTrimNote(header.Variant, dropped); note != "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), note)
+			}
+			outputSize = len(trimmed)
 		}
 		// A column-major variant (PKSL/PKUL) stores pixel data only: scatter it
 		// back with the geometry its length names (80x200 or 64x192), keep the
@@ -1199,6 +1216,65 @@ func pksColumnMajorScreen(variant compress.PKSVariant) (numCol, numLig int) {
 		return cpc.UnderscanCols, cpc.UnderscanLines
 	}
 	return cpc.StandardCols, cpc.StandardLines
+}
+
+// pksPayloadSlack is how many bytes a PKS payload may carry past the screen it
+// packs and still be read as that screen: the tail of the last match the encoder
+// emitted, which copies at most one LZW string (256 bytes) past the end of the
+// picture. The corpus holds screens with 1 to 59 such bytes and a few with a
+// 210-253-byte tail — BLCKTIGR.SCR carries 45 — all of them after the last byte
+// the screen addresses, so dropping them renders the same picture. A longer tail
+// is a different payload: the 16000-byte underscan image padded inside the
+// standard 80x200 frame is 3712 bytes past an underscan screen and stays
+// refused.
+const pksPayloadSlack = compress.MaxString
+
+// pksVariantScreen returns the screen a PKS variant packs. The "L" variants hold
+// the same 80x200 / 64x192 shape as the others; only their payload is
+// column-major pixel data instead of the dump, so it is numCol*numLig bytes
+// rather than cpc.BitmapSize of them.
+func pksVariantScreen(variant compress.PKSVariant) (numCol, numLig int) {
+	switch variant {
+	case compress.PKUL, compress.PKU3, compress.PKUP:
+		return cpc.UnderscanCols, cpc.UnderscanLines
+	case compress.PKVL, compress.PKVP:
+		return cpc.OverscanCols, cpc.OverscanLines
+	}
+	return cpc.StandardCols, cpc.StandardLines
+}
+
+// pksScreenPayloadSize returns the payload size a variant's screen holds: the
+// column-major pixel bytes for the "L" variants (16000 or 12288) and the dump
+// size for the others (16336, 15872 or 31936).
+func pksScreenPayloadSize(variant compress.PKSVariant) int {
+	numCol, numLig := pksVariantScreen(variant)
+	if pksColumnMajorPayload(variant) {
+		return numCol * numLig
+	}
+	return cpc.BitmapSize(numCol, numLig)
+}
+
+// pksTrimPayload drops the bytes a payload carries past the screen the variant
+// names and says how many. Only a tail of up to pksPayloadSlack is dropped: a
+// payload that is shorter, or longer than that, is returned untouched for the
+// geometry check to refuse with its own message.
+func pksTrimPayload(variant compress.PKSVariant, payload []byte) ([]byte, int) {
+	drop := len(payload) - pksScreenPayloadSize(variant)
+	if drop <= 0 || drop > pksPayloadSlack {
+		return payload, 0
+	}
+	return payload[:len(payload)-drop], drop
+}
+
+// pksTrimNote says what a trimmed payload carried past its screen, for the
+// warning a reader prints, and returns "" when nothing was dropped.
+func pksTrimNote(variant compress.PKSVariant, dropped int) string {
+	if dropped == 0 {
+		return ""
+	}
+	numCol, numLig := pksVariantScreen(variant)
+	return fmt.Sprintf("Warning: PKS payload carries %d bytes past the %dx%d screen it packs; dropping them",
+		dropped, numCol, numLig)
 }
 
 // pksColumnMajorGeometry validates a depacked column-major payload against the
@@ -1793,6 +1869,18 @@ func convertSCRToPNG(inputFile, outputFile string, warn io.Writer, verbose bool)
 			return fmt.Errorf("failed to unpack PKS input: %w", derr)
 		}
 		payload = depacked[:n]
+		// A payload may carry the tail of the encoder's last match past the
+		// picture (see pksPayloadSlack). Dropping it here — with a word about it —
+		// is what lets the geometry be read from the payload size at all, and the
+		// bytes are past the last one the screen addresses, so the picture is
+		// unaffected.
+		if header != nil {
+			var dropped int
+			payload, dropped = pksTrimPayload(header.Variant, payload)
+			if note := pksTrimNote(header.Variant, dropped); note != "" && warn != nil {
+				fmt.Fprintln(warn, note)
+			}
+		}
 		if header != nil && pksColumnMajorPayload(header.Variant) {
 			numCol, numLig, geoErr := pksColumnMajorGeometry(header.Variant, len(payload))
 			if geoErr != nil {

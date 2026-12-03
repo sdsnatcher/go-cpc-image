@@ -475,6 +475,178 @@ func TestCLIPackAndUnpackPKS(t *testing.T) {
 	}
 }
 
+// TestCLIUnpackPKSPayloadTail pins the tolerance for a payload that carries a few
+// bytes past the screen it packs: encoders do emit the tail of their last match
+// after the picture — the corpus holds screens with 1 to 59 such bytes, a few with
+// a 210-253-byte tail, and BLCKTIGR.SCR 45 — so a payload of up to one LZW string
+// more than the screen is read as that screen, with a warning, instead of being
+// refused. A longer tail is a different payload and stays refused.
+func TestCLIUnpackPKSPayloadTail(t *testing.T) {
+	stdDump := mkRawSCR(cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines))
+	stdPal := []byte{1, 0, 1, 2, 3, 6, 9, 10, 11, 12, 15, 18, 19, 20, 24, 25, 26}
+
+	// writePKS packs data into an AMSDOS-wrapped PKS file, the way the corpus
+	// screens are stored.
+	writePKS := func(t *testing.T, path string, data []byte, variant compress.PKSVariant, pal []byte) {
+		t.Helper()
+		buf := make([]byte, len(data)*2+1024)
+		n, err := compress.NewCompressor().PKS().PackPKS(data, len(data), buf, variant, pal)
+		if err != nil {
+			t.Fatalf("PackPKS failed: %v", err)
+		}
+		if err := os.WriteFile(path, amsdosWrap(t, buf[:n], 0xC000), 0644); err != nil {
+			t.Fatalf("write PKS fixture failed: %v", err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		data     []byte
+		variant  compress.PKSVariant
+		pal      []byte
+		wantSize int
+		wantWarn string
+	}{
+		{
+			name:     "column-major payload with a 4-byte tail",
+			data:     append(cpc.ScreenToColumnMajor(stdDump, cpc.StandardCols, cpc.StandardLines), 0, 0, 0, 0),
+			variant:  compress.PKSL,
+			pal:      stdPal,
+			wantSize: cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines),
+			wantWarn: "4 bytes past the 80x200 screen",
+		},
+		{
+			name:     "dump payload with a 45-byte tail",
+			data:     append(append([]byte{}, stdDump...), bytes.Repeat([]byte{0xA5}, 45)...),
+			variant:  compress.PKS3,
+			wantSize: cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines),
+			wantWarn: "45 bytes past the 80x200 screen",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			inPath := filepath.Join(dir, "screen.scr")
+			writePKS(t, inPath, tc.data, tc.variant, tc.pal)
+			outPath := filepath.Join(dir, "restored.scr")
+
+			var stderr bytes.Buffer
+			rootCmd.SetErr(&stderr)
+			defer rootCmd.SetErr(os.Stderr)
+
+			// No --method: the PK signature selects the PKS family, and leaving
+			// the flag alone keeps it from leaking into the tests that follow.
+			rootCmd.SetArgs([]string{"unpack", "-i", inPath, "-o", outPath})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("unpack failed: %v", err)
+			}
+
+			restored := mustRead(t, outPath)
+			if len(restored) != tc.wantSize {
+				t.Errorf("restored dump is %d bytes, want %d (the tail belongs to no picture)", len(restored), tc.wantSize)
+			}
+			if !strings.Contains(stderr.String(), tc.wantWarn) {
+				t.Errorf("stderr does not report the dropped tail (%q): %q", tc.wantWarn, stderr.String())
+			}
+		})
+	}
+
+	// The same tolerance has to reach the SCR -> PNG reading, which unpacks the
+	// screen itself: the 45-byte tail is BLCKTIGR.SCR's shape.
+	t.Run("convert reads the trimmed screen", func(t *testing.T) {
+		dir := t.TempDir()
+		inPath := filepath.Join(dir, "screen.scr")
+		writePKS(t, inPath, append(append([]byte{}, stdDump...), bytes.Repeat([]byte{0xA5}, 45)...), compress.PKS3, nil)
+		outPath := filepath.Join(dir, "screen.png")
+
+		var stderr bytes.Buffer
+		rootCmd.SetErr(&stderr)
+		defer rootCmd.SetErr(os.Stderr)
+		resetConvertFlags(t)
+		defer resetConvertFlags(t)
+
+		rootCmd.SetArgs([]string{"convert", "-i", inPath, "-o", outPath})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("convert SCR -> PNG failed: %v", err)
+		}
+		img := decodeIndexedPNG(t, outPath)
+		if got := img.Bounds(); got.Dx() != 320 || got.Dy() != 200 {
+			t.Errorf("PNG is %dx%d, want 320x200", got.Dx(), got.Dy())
+		}
+		if !strings.Contains(stderr.String(), "45 bytes past the 80x200 screen") {
+			t.Errorf("convert did not report the dropped tail: %q", stderr.String())
+		}
+	})
+
+	// One byte past what a single LZW string can carry is no longer the tail of
+	// the picture's last match, so the rendering side has to refuse it rather
+	// than read 16593 bytes as a 16336-byte screen.
+	t.Run("convert refuses a tail past one LZW string", func(t *testing.T) {
+		dir := t.TempDir()
+		inPath := filepath.Join(dir, "screen.scr")
+		writePKS(t, inPath, append(append([]byte{}, stdDump...), bytes.Repeat([]byte{0xA5}, compress.MaxString+1)...), compress.PKS3, nil)
+		outPath := filepath.Join(dir, "screen.png")
+
+		resetConvertFlags(t)
+		defer resetConvertFlags(t)
+
+		rootCmd.SetArgs([]string{"convert", "-i", inPath, "-o", outPath})
+		err := rootCmd.Execute()
+		if err == nil {
+			t.Fatal("convert read a payload whose tail is longer than a screen's")
+		}
+		if !strings.Contains(err.Error(), "payload size") {
+			t.Errorf("error should name the payload size, got: %v", err)
+		}
+		if _, serr := os.Stat(outPath); serr == nil {
+			t.Error("convert must not write a PNG when it rejects the input")
+		}
+	})
+}
+
+// TestCLIPackNormalizesPayloadTail verifies the writing side of the same rule: a
+// dump that carries a tail nothing renders is dropped before it is compressed, so
+// the file holds exactly the screen its variant names and reads back without
+// needing the trim again.
+func TestCLIPackNormalizesPayloadTail(t *testing.T) {
+	dump := mkRawSCR(cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines))
+	withTail := append(append([]byte{}, dump...), bytes.Repeat([]byte{0xA5}, 45)...)
+
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "screen.scr")
+	if err := os.WriteFile(inPath, withTail, 0644); err != nil {
+		t.Fatalf("write screen failed: %v", err)
+	}
+	outPath := filepath.Join(dir, "screen.pks")
+
+	var stderr bytes.Buffer
+	rootCmd.SetErr(&stderr)
+	defer rootCmd.SetErr(os.Stderr)
+
+	rootCmd.SetArgs([]string{"pack", "-i", inPath, "-o", outPath, "--method", "pks3"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("pack failed: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "45 bytes past the 80x200 screen") {
+		t.Errorf("pack did not say it dropped the tail: %q", stderr.String())
+	}
+
+	packed := mustRead(t, outPath)
+	if !cpc.CheckAmsdos(packed) {
+		t.Fatal("packed file is missing a valid AMSDOS header")
+	}
+	depacked := make([]byte, 0x20000)
+	n, _, err := compress.NewCompressor().PKS().DepackPKS(packed[128:], depacked)
+	if err != nil {
+		t.Fatalf("DepackPKS failed: %v", err)
+	}
+	if n != len(dump) {
+		t.Errorf("packed payload decompresses to %d bytes, want %d (the tail must be dropped before compressing)", n, len(dump))
+	}
+	if !bytes.Equal(depacked[:n], dump) {
+		t.Error("the picture changed when the tail was dropped")
+	}
+}
+
 // TestCLIPackPaletteFlag verifies the `pack --palette <file.pal>` support: the
 // external palette overrides the ModePal embedded in the input screen, is stored
 // in the PKSL header, survives the unpack round-trip, and is ignored (with a
@@ -3182,7 +3354,7 @@ func TestCLIUnpackRejectsRenderedOutputFormats(t *testing.T) {
 
 // TestCLIVersionFlag verifies that --version reports the release being built.
 // The flag went missing during the import from the 1.2.0-pks tree, and the
-// string it reports must name this release (1.3.1), not the unofficial -pks
+// string it reports must name this release (1.3.2), not the unofficial -pks
 // build it replaced; the verbose banner carries the same string.
 func TestCLIVersionFlag(t *testing.T) {
 	var out bytes.Buffer
@@ -3198,8 +3370,8 @@ func TestCLIVersionFlag(t *testing.T) {
 	if got := strings.TrimSpace(out.String()); got != want {
 		t.Errorf("--version printed %q, want %q", got, want)
 	}
-	if version.Version != "1.3.1" {
-		t.Errorf("version = %q, want the released 1.3.1", version.Version)
+	if version.Version != "1.3.2" {
+		t.Errorf("version = %q, want the released 1.3.2", version.Version)
 	}
 	// -v stays the verbose shorthand: cobra drops the -v alias for --version
 	// when the shorthand is taken, and a silent `-v` (no banner) would mean the
