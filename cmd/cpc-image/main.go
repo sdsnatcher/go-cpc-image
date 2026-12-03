@@ -454,16 +454,20 @@ func runConvert(cmd *cobra.Command, args []string) error {
 
 // screenAmsdosPayload reports whether data starts with an AMSDOS header that
 // describes a whole screen and, when it does, returns the payload that follows
-// it together with the declared load address. The prefix has to look like a
-// header first — a name and a file type, see cpc.AmsdosFieldsPlausible — so a
-// run of bytes that merely passes a checksum comparison (128 zero bytes sum to
-// a stored 0) is never taken for one. Headers whose checksum this package does
-// not validate are still accepted on their fields, as long as those describe a
-// screen: some writers produce a checksum CheckAmsdos rejects, and refusing
-// those would compress the header as if it were picture data. A file that is
-// not a screen is left alone, so pack never drops a header it should keep.
+// it together with the declared load address. A header this package validates
+// (see cpc.CheckAmsdos) is always stripped. One it does not validate is still
+// stripped when its fields describe a screen: the binary file type, a length
+// that matches the file, a screen load address and a payload of a size a CPC
+// screen can have — the shape of the reference screens and of the packed files
+// built around them. The name is deliberately not part of that test: writers do
+// leave a stray control byte in it (RST30+.SCR reads "RAHOW\x0B") and the 128
+// bytes describe the screen behind them all the same, so refusing those would
+// compress the header as if it were picture data. A run of bytes that merely
+// passes a checksum comparison is never taken for one — 128 zero bytes sum to a
+// stored 0 but carry file type 0 — and a file that is not a screen is left
+// alone, so pack never drops a header it should keep.
 func screenAmsdosPayload(data []byte) ([]byte, uint16, bool) {
-	if len(data) < 128 || !cpc.AmsdosFieldsPlausible(data) {
+	if len(data) < 128 {
 		return nil, 0, false
 	}
 
@@ -476,8 +480,9 @@ func screenAmsdosPayload(data []byte) ([]byte, uint16, bool) {
 	}
 
 	// Lenient path: binary file type, a length that matches the file, a screen
-	// load address and a payload of a size a CPC screen can have. This is the
-	// shape of the reference screens and of the packed files built around them.
+	// load address and a payload of a size a CPC screen can have. The type byte
+	// alone (2 out of 256 values) is what keeps picture data from being read as
+	// a header here.
 	payload := len(data) - 128
 	if ent.FileType != 2 || int(ent.Length) != payload {
 		return nil, 0, false
@@ -496,10 +501,12 @@ func screenAmsdosPayload(data []byte) ([]byte, uint16, bool) {
 // worth saying. It never changes how the file is read: a header whose checksum
 // or whose fields do not hold up is a warning, not an error — writers do get a
 // field wrong, and the lenient screen path accepts those — it only makes the
-// reading visible. Arbitrary data stays silent: a prefix whose name field is
-// not text is not a header attempt, and packing a plain binary must not nag,
-// while a zeroed prefix is reported, because that is the case this tool used to
-// read as headed and lose its first 128 bytes to.
+// reading visible. A prefix read as a header is therefore always reported, even
+// when its name is not text (the lenient path accepts one on its screen fields),
+// while arbitrary data stays silent: a prefix whose name field is not text and
+// that describes no screen is not a header attempt, and packing a plain binary
+// must not nag. A zeroed prefix is reported too, because that is the case this
+// tool used to read as headed and lose its first 128 bytes to.
 func amsdosNote(data []byte) string {
 	if len(data) < 128 {
 		return ""
@@ -507,7 +514,8 @@ func amsdosNote(data []byte) string {
 	if !anyNonZero(data[:128]) {
 		return "Warning: the 128-byte prefix is a zeroed AMSDOS header; reading the file as it is"
 	}
-	if !cpc.AmsdosNameReadable(data) {
+	_, _, headed := screenAmsdosPayload(data)
+	if !headed && !cpc.AmsdosNameReadable(data) {
 		return ""
 	}
 	issues := cpc.AmsdosIssues(data, len(data)-128)
@@ -1096,11 +1104,12 @@ func anyNonZero(b []byte) bool {
 }
 
 // pksVariantSignals reads the signals `pack --method pks` keys on: overscan
-// (AMSDOS load address 0x0200, or a payload of a full 16K bank) and the mode
-// byte at 0x17D0 (standard) / 0x600 (overscan), whose 0x80 bit marks a CPC Plus
-// screen. haveMode is false when the dump is too short to hold that byte.
+// (AMSDOS load address 0x0200, or a payload longer than the 16 KB screen bank,
+// which only the 31936-byte overscan dump is) and the mode byte at 0x17D0
+// (standard) / 0x600 (overscan), whose 0x80 bit marks a CPC Plus screen.
+// haveMode is false when the dump is too short to hold that byte.
 func pksVariantSignals(bitmap []byte, amsAddr uint16) (overscan bool, modeByte byte, haveMode bool) {
-	overscan = (amsAddr == 0x0200) || (amsAddr == 0 && len(bitmap) >= 0x4000)
+	overscan = (amsAddr == 0x0200) || (amsAddr == 0 && len(bitmap) > cpc.ScreenBankSize)
 	modeOffset := cpc.ModePalOffset
 	if overscan {
 		modeOffset = cpc.OverscanModePalOffset
@@ -1271,10 +1280,13 @@ func pksVariantName(variant compress.PKSVariant) string {
 }
 
 // isKnownScreenSize reports whether n is a plausible decompressed CPC screen
-// payload size (standard or overscan bitmap).
+// payload size: a standard dump (see isStandardScreenDump), an underscan or
+// overscan bitmap, or the column-major pixel buffer of a PKSL/PKUL variant.
 func isKnownScreenSize(n int) bool {
+	if isStandardScreenDump(n) {
+		return true
+	}
 	screenSizes := map[int]bool{
-		cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines):   true,
 		cpc.BitmapSize(cpc.OverscanCols, cpc.OverscanLines):   true,
 		cpc.BitmapSize(cpc.UnderscanCols, cpc.UnderscanLines): true,
 		cpc.StandardCols * cpc.StandardLines:                  true, // PKSL pixel payload
@@ -1638,21 +1650,34 @@ func nearestPalIndex(palRGB []int, rgb int) uint8 {
 	return uint8(best)
 }
 
+// isStandardScreenDump reports whether n can be the payload of a standard 80x200
+// screen dump: the 16336 bytes its layout addresses, up to the 16384 bytes of the
+// screen bank it lives in. A grabber that saves the whole bank (&C000..&FFFF), or
+// a writer that pads to a block boundary, stores up to 48 bytes past the last
+// column that the layout never reads, so every length in that window renders the
+// same picture. A shorter payload would be missing part of the last line, and a
+// longer one is not a standard dump at all.
+func isStandardScreenDump(n int) bool {
+	return n >= cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines) && n <= cpc.ScreenBankSize
+}
+
 // scrGeometry returns the CPC screen geometry (columns, lines) of a raw SCR
-// payload. A screen dump comes in three layouts: the standard 80x200 one
-// (16336 bytes), the underscan 64x192 one (15872 bytes, which addresses its
-// pixels differently) and the overscan 96x272 one (31936 bytes, whose lines
-// past 255 live in the second half of the payload). A payload of none of those
-// sizes is not a screen that can be rendered faithfully — reading it as 80x200
-// anyway is exactly how an overscan dump used to lose its lower half — so it is
-// reported as unknown and the caller rejects it.
+// payload. A screen dump comes in three shapes: the standard 80x200 one (16336
+// bytes of picture in a 16384-byte screen bank, see isStandardScreenDump), the
+// underscan 64x192 one (15872 bytes, which addresses its pixels differently) and
+// the overscan 96x272 one (31936 bytes, whose lines past 255 live in the second
+// half of the payload). Those windows do not overlap — 15872 ends below 16336 and
+// 31936 starts above 16384 — so a payload size names one geometry. Any other size
+// is not a screen that can be rendered faithfully — reading it as 80x200 anyway
+// is exactly how an overscan dump used to lose its lower half — so it is reported
+// as unknown and the caller rejects it.
 func scrGeometry(payloadLen int) (numCol, numLig int, known bool) {
-	switch payloadLen {
-	case cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines):
+	switch {
+	case isStandardScreenDump(payloadLen):
 		return cpc.StandardCols, cpc.StandardLines, true
-	case cpc.BitmapSize(cpc.UnderscanCols, cpc.UnderscanLines):
+	case payloadLen == cpc.BitmapSize(cpc.UnderscanCols, cpc.UnderscanLines):
 		return cpc.UnderscanCols, cpc.UnderscanLines, true
-	case cpc.BitmapSize(cpc.OverscanCols, cpc.OverscanLines):
+	case payloadLen == cpc.BitmapSize(cpc.OverscanCols, cpc.OverscanLines):
 		return cpc.OverscanCols, cpc.OverscanLines, true
 	}
 	return 0, 0, false
@@ -1786,14 +1811,18 @@ func convertSCRToPNG(inputFile, outputFile string, warn io.Writer, verbose bool)
 
 	// The geometry follows from the payload size: a 15872-byte underscan dump
 	// addresses its pixels differently from the standard 80x200 one, and a
-	// 31936-byte overscan dump does not fit that layout at all. Any other size
-	// is not a screen that can be rendered faithfully, so it is rejected instead
-	// of being read as a standard one.
+	// 31936-byte overscan dump does not fit that layout at all. A standard dump
+	// may carry up to the 48 bytes of screen bank past its last column (see
+	// isStandardScreenDump), which render the same picture. Any other size is not
+	// a screen that can be rendered faithfully, so it is rejected instead of being
+	// read as a standard one.
 	numCol, numLig, known := scrGeometry(len(payload))
 	if !known {
-		return fmt.Errorf("unrecognized SCR payload size: %d bytes (a screen dump is %d bytes for 80x200, %d for 64x192 underscan or %d for 96x272 overscan)",
+		return fmt.Errorf("unrecognized SCR payload size: %d bytes (an 80x200 screen dump is %d-%d bytes — %d of picture in a %d-byte screen bank — %d for 64x192 underscan or %d for 96x272 overscan)",
 			len(payload),
+			cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines), cpc.ScreenBankSize,
 			cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines),
+			cpc.ScreenBankSize,
 			cpc.BitmapSize(cpc.UnderscanCols, cpc.UnderscanLines),
 			cpc.BitmapSize(cpc.OverscanCols, cpc.OverscanLines))
 	}

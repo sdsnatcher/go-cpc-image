@@ -14,7 +14,7 @@ This creates the `cpc-image` executable in the project root.
 
 ## Global flags
 
-- `--version` - print the release version (`convimgcpc version 1.3.0`) and exit
+- `--version` - print the release version (`convimgcpc version 1.3.1`) and exit
 - `-v, --verbose` - print a banner naming the version and the details of every step
 
 ## Commands
@@ -39,16 +39,21 @@ cannot be told apart from a corrupt stream: it is refused with a message saying 
 rather than rendered as garbage.
 
 The geometry comes from the payload size and the whole payload is rendered: a
-16336-byte dump is a standard 80x200 screen, a 15872-byte one an underscan
-64x192 screen, and a 31936-byte one an **overscan** 96x272 screen (mode byte and
-palette at `&600`) whose lines past 255 live in the second half of the file. A
-leading AMSDOS header is stripped with the same rule `pack` uses — its fields
-first, its checksum for confirmation — and a header with a problem is reported on
-stderr before the file is read as it is. A payload of none of those sizes is
-refused with a **non-zero exit** and nothing written, rather than guessed as a
-standard screen: that is also what a file of zeros gets, whose first 128 bytes
-used to pass for a header (0 sums to a stored 0) and which used to render as a
-320x200 or 256x192 screen.
+standard 80x200 dump is **16336 to 16384 bytes** — the layout addresses 16336, and
+a grabber that saves the whole 16 KB screen bank, or a writer that pads to a block
+boundary, stores up to 48 more bytes the picture never reaches — a 15872-byte one
+an underscan 64x192 screen, and a 31936-byte one an **overscan** 96x272 screen
+(mode byte and palette at `&600`) whose lines past 255 live in the second half of
+the file. Those windows do not overlap, so a payload size names one geometry. A
+leading AMSDOS header is stripped with the same rule `pack` uses: a header that
+validates, or one whose fields describe a whole screen even when its checksum or
+its name does not hold up — a stray control byte in the name is reported, not
+rendered as picture data — and a header with a problem is reported on stderr
+before the file is read as it is. A payload of none of those sizes is refused with
+a **non-zero exit** and nothing written, rather than guessed as a standard screen:
+that is also what a file of zeros gets, whose first 128 bytes used to pass for a
+header (0 sums to a stored 0) and which used to render as a 320x200 or 256x192
+screen.
 
 The PNG holds the screen's own picture — one pixel per CPC pixel, one row per CRTC
 line — magnified by whole pixels so the mode's pixels come out square: 320x200 /
@@ -332,15 +337,16 @@ payload.
 **Rejecting raw (uncompressed) SCR input:** in auto-detect mode, `unpack` refuses
 to operate on a raw (already-uncompressed) CPC screen dump: a valid AMSDOS header
 with a screen load address (`&C000` or `&0200`), or a payload whose size matches
-the standard (16336 bytes) or overscan (31936 bytes) bitmap, fails with a
-non-zero exit. This prevents silently emitting garbage or echoing the input back.
-With an explicit `--method`, the CLI keeps trying but still rejects a trivial
-LZW round-trip (input echoed byte-for-byte).
+the standard (16336 to 16384 bytes — the picture plus the rest of the 16 KB bank it
+lives in) or overscan (31936 bytes) bitmap, fails with a non-zero exit. This
+prevents silently emitting garbage or echoing the input back. With an explicit
+`--method`, the CLI keeps trying but still rejects a trivial LZW round-trip (input
+echoed byte-for-byte).
 
 **Rejecting unrecognized data:** LZW decompression of an unknown/non-LZW file can
 succeed with a bogus output. To prevent emitting a corrupt file, `unpack` only
 accepts LZW output whose size matches a recognized CPC screen payload
-(16336 / 31936 / 16000 bytes); anything else fails with a non-zero exit.
+(16336-16384 / 31936 / 16000 bytes); anything else fails with a non-zero exit.
 
 **Rejecting output names it cannot honour:** `unpack` writes the decompressed
 bytes as they are — a screen dump for the PKS family, the plain stream for LZW and

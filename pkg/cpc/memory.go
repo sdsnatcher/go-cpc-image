@@ -44,6 +44,13 @@ const (
 	UnderscanLines = 192 // 192 lines * 2 pixels = 384 pixels high
 )
 
+// ScreenBankSize is the CPC's 16 KB screen bank, from &C000 to &FFFF. A screen
+// grabbed whole — SAVE"x",b,&C000,&4000 — is this long whatever geometry the
+// dump holds: the standard 80x200 layout addresses the first 16336 bytes of it
+// (see BitmapSize), so the last 48 bytes of such a dump are unused memory rather
+// than part of the picture.
+const ScreenBankSize = 0x4000
+
 // ModePalOffset is the offset of the embedded ModePal block in a standard SCR
 // (mode byte + 16 ink values). Overscan dumps carry it at
 // OverscanModePalOffset instead; underscan dumps keep it here, exactly like

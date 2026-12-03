@@ -1441,6 +1441,191 @@ func TestCLIConvertSCRToPNGGeometry(t *testing.T) {
 	}
 }
 
+// TestCLIConvertSCRToPNGPaddedDump pins the second form a standard screen dump
+// comes in: the 80x200 layout addresses 16336 bytes, and the screen bank it lives
+// in is 16384, so a grabber that saves the whole bank — or a writer that pads to a
+// block boundary — stores up to 48 bytes past the last column that the picture
+// never reaches. Every length in that window is the same screen, and the tail has
+// to be ignored rather than shift the picture.
+func TestCLIConvertSCRToPNGPaddedDump(t *testing.T) {
+	defer resetConvertFlags(t)
+
+	dump := syntheticSCR(cpc.StandardCols, cpc.StandardLines, 0)
+
+	render := func(t *testing.T, data []byte) *image.Paletted {
+		t.Helper()
+		dir := t.TempDir()
+		inPath := filepath.Join(dir, "screen.scr")
+		if err := os.WriteFile(inPath, data, 0644); err != nil {
+			t.Fatalf("write screen failed: %v", err)
+		}
+		outPath := filepath.Join(dir, "screen.png")
+
+		resetConvertFlags(t)
+		rootCmd.SetArgs([]string{"convert", "-i", inPath, "-o", outPath})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		return decodeIndexedPNG(t, outPath)
+	}
+	plain := render(t, dump)
+
+	for _, tc := range []struct {
+		name string
+		pad  int
+	}{
+		{"one byte past the last column", 1},
+		{"padded to a block boundary", 17},
+		{"the whole 16 KB screen bank", cpc.ScreenBankSize - len(dump)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 0xFF in the tail proves it is never read as picture data.
+			padded := append(append([]byte{}, dump...), bytes.Repeat([]byte{0xFF}, tc.pad)...)
+			img := render(t, padded)
+
+			if got := img.Bounds(); got.Dx() != 320 || got.Dy() != 200 {
+				t.Fatalf("PNG is %dx%d, want 320x200 (a standard 80x200 screen)", got.Dx(), got.Dy())
+			}
+			for y := 0; y < 200; y++ {
+				for x := 0; x < 320; x++ {
+					if want, got := plain.ColorIndexAt(x, y), img.ColorIndexAt(x, y); want != got {
+						t.Fatalf("pixel (%d,%d) = pen %d in the padded dump, pen %d in the %d-byte one",
+							x, y, got, want, len(dump))
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestCLIConvertSCRToPNGHeaderShapes pins the two headers the corpus puts around
+// a standard screen, both of which the conversion used to refuse:
+//
+//   - BANANA.SCR: a header whose checksum holds up and whose length field names
+//     the 16336 bytes the 80x200 layout addresses, while the file stores the
+//     whole 16 KB bank. The header is stripped, and the 16384-byte payload is
+//     read as the standard screen it is.
+//   - RST30+.SCR: a header whose name carries a control byte where the padding
+//     belongs ("RAHOW\x0B"), so the field test rejects it as a name. The screen
+//     fields still describe a whole screen, so the header is stripped all the
+//     same and the odd name is reported — instead of 128 bytes of it being
+//     rendered as pixels and the picture shifted out of the window.
+func TestCLIConvertSCRToPNGHeaderShapes(t *testing.T) {
+	stdSize := cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines)
+
+	for _, tc := range []struct {
+		name     string
+		build    func(t *testing.T) []byte
+		wantWarn string
+	}{
+		{
+			name: "length names the layout, file holds the whole bank",
+			build: func(t *testing.T) []byte {
+				t.Helper()
+				dump := syntheticSCR(cpc.StandardCols, cpc.StandardLines, 0)
+				bank := append(append([]byte{}, dump...), make([]byte, cpc.ScreenBankSize-len(dump))...)
+				hdr, err := cpc.AmsdosToByte(cpc.CreeEntete("BANANA.SCR", 0xC000, uint16(stdSize), 0xC7D0))
+				if err != nil {
+					t.Fatalf("AmsdosToByte failed: %v", err)
+				}
+				return append(hdr, bank...)
+			},
+			wantWarn: "length field",
+		},
+		{
+			name: "control byte in the name",
+			build: func(t *testing.T) []byte {
+				t.Helper()
+				hdr := cpc.CreeEntete("RAHOW.SCR", 0xC000, uint16(stdSize), 0xC7D0)
+				hdr.FileName[5] = 0x0B // "RAHOW\x0B": junk where the padding goes
+				hdr.CheckSum = uint16(cpc.CalcCheckSumStruct(hdr))
+				hdrBytes, err := cpc.AmsdosToByte(hdr)
+				if err != nil {
+					t.Fatalf("AmsdosToByte failed: %v", err)
+				}
+				return append(hdrBytes, syntheticSCR(cpc.StandardCols, cpc.StandardLines, 0)...)
+			},
+			wantWarn: "file name",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			inPath := filepath.Join(dir, "screen.scr")
+			if err := os.WriteFile(inPath, tc.build(t), 0644); err != nil {
+				t.Fatalf("write screen failed: %v", err)
+			}
+			outPath := filepath.Join(dir, "screen.png")
+
+			var stderr bytes.Buffer
+			rootCmd.SetErr(&stderr)
+			defer rootCmd.SetErr(os.Stderr)
+			resetConvertFlags(t)
+			defer resetConvertFlags(t)
+
+			rootCmd.SetArgs([]string{"convert", "-i", inPath, "-o", outPath})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("convert SCR -> PNG failed: %v", err)
+			}
+
+			img := decodeIndexedPNG(t, outPath)
+			if got := img.Bounds(); got.Dx() != 320 || got.Dy() != 200 {
+				t.Errorf("PNG is %dx%d, want 320x200 (a standard 80x200 screen)", got.Dx(), got.Dy())
+			}
+			if len(img.Palette) != 16 {
+				t.Errorf("palette entries = %d, want 16", len(img.Palette))
+			}
+			if !strings.Contains(stderr.String(), tc.wantWarn) {
+				t.Errorf("stderr does not report the header field (%q): %q", tc.wantWarn, stderr.String())
+			}
+		})
+	}
+}
+
+// TestCLIConvertRealBankScreens renders the two reference screens that were
+// reported as refused, straight from the corpus: a mode 0 screen stored as the
+// whole 16 KB bank behind a header whose length field names the 16336 bytes the
+// layout addresses (BANANA.SCR), and a mode 0+ screen behind a header whose name
+// carries a control byte (RST30+.SCR). Both are standard 80x200 screens, so both
+// come out at 320x200 with the pens of the picture in them.
+func TestCLIConvertRealBankScreens(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rel  string
+	}{
+		{"whole 16 KB bank behind a length-mismatched header", "mode0/standard_160x200/raw+pal/BANANA.SCR"},
+		{"control byte in the header's name (mode 0+)", "mode0+/standard_160x200/raw/RST30+.SCR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inPath := corpusPath(t, tc.rel)
+			outPath := filepath.Join(t.TempDir(), "out.png")
+
+			resetConvertFlags(t)
+			defer resetConvertFlags(t)
+			rootCmd.SetArgs([]string{"convert", "-i", inPath, "-o", outPath})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("convert failed: %v", err)
+			}
+
+			img := decodeIndexedPNG(t, outPath)
+			if got := img.Bounds(); got.Dx() != 320 || got.Dy() != 200 {
+				t.Fatalf("PNG is %dx%d, want 320x200 (a standard 80x200 screen)", got.Dx(), got.Dy())
+			}
+			if len(img.Palette) != 16 {
+				t.Fatalf("palette entries = %d, want 16", len(img.Palette))
+			}
+			pens := map[uint8]bool{}
+			for y := 0; y < 200; y++ {
+				for x := 0; x < 320; x++ {
+					pens[img.ColorIndexAt(x, y)] = true
+				}
+			}
+			if len(pens) < 2 {
+				t.Errorf("the picture holds %d pens: a single pen means the dump was read as an empty screen", len(pens))
+			}
+		})
+	}
+}
+
 // TestCLIConvertOverscanSCRToPNG renders a synthetic overscan dump in full: the
 // lines past 255 live past the 16 KB a loader that reads only the first half of
 // the payload would copy, so a blank lower half is the truncation signature. The
@@ -1526,8 +1711,11 @@ func TestCLIConvertOverscanSCRToPNG(t *testing.T) {
 
 // TestCLIConvertRejectsUnknownSCRSize verifies that a payload of no screen size
 // is refused with a non-zero exit and no output file, instead of being read as a
-// standard 80x200 screen. The sizes are exact: guessing a geometry is what used
-// to turn an overscan dump into a half-empty picture.
+// standard 80x200 screen. The window is bracketed rather than guessed: a standard
+// dump needs the 16336 bytes the layout addresses and cannot exceed the 16384-byte
+// screen bank it lives in (see isStandardScreenDump), and the underscan and
+// overscan sizes are exact — guessing a geometry is what used to turn an overscan
+// dump into a half-empty picture.
 func TestCLIConvertRejectsUnknownSCRSize(t *testing.T) {
 	resetConvertFlags(t)
 	defer resetConvertFlags(t)
@@ -1541,8 +1729,9 @@ func TestCLIConvertRejectsUnknownSCRSize(t *testing.T) {
 		{"standard payload one byte short", func(*testing.T) []byte {
 			return syntheticSCR(cpc.StandardCols, cpc.StandardLines, 1)[:stdSize-1]
 		}},
-		{"standard payload one byte long", func(*testing.T) []byte {
-			return append(syntheticSCR(cpc.StandardCols, cpc.StandardLines, 1), 0)
+		{"payload one byte past the screen bank", func(*testing.T) []byte {
+			return append(syntheticSCR(cpc.StandardCols, cpc.StandardLines, 1),
+				make([]byte, cpc.ScreenBankSize-stdSize+1)...)
 		}},
 		{"truncated payload wrapped in a header", func(t *testing.T) []byte {
 			return amsdosWrap(t, syntheticSCR(cpc.StandardCols, cpc.StandardLines, 1)[:stdSize-1], 0xC000)
@@ -2993,7 +3182,7 @@ func TestCLIUnpackRejectsRenderedOutputFormats(t *testing.T) {
 
 // TestCLIVersionFlag verifies that --version reports the release being built.
 // The flag went missing during the import from the 1.2.0-pks tree, and the
-// string it reports must name this release (1.3.0), not the unofficial -pks
+// string it reports must name this release (1.3.1), not the unofficial -pks
 // build it replaced; the verbose banner carries the same string.
 func TestCLIVersionFlag(t *testing.T) {
 	var out bytes.Buffer
@@ -3009,8 +3198,8 @@ func TestCLIVersionFlag(t *testing.T) {
 	if got := strings.TrimSpace(out.String()); got != want {
 		t.Errorf("--version printed %q, want %q", got, want)
 	}
-	if version.Version != "1.3.0" {
-		t.Errorf("version = %q, want the released 1.3.0", version.Version)
+	if version.Version != "1.3.1" {
+		t.Errorf("version = %q, want the released 1.3.1", version.Version)
 	}
 	// -v stays the verbose shorthand: cobra drops the -v alias for --version
 	// when the shorthand is taken, and a silent `-v` (no banner) would mean the

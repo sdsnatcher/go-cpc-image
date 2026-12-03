@@ -4,7 +4,7 @@
 
 ### Core CLI Structure
 - **Version reporting:** `internal/version` holds the single version string shared
-  by the CLI and the GUI; `--version` prints `convimgcpc version 1.3.0`, and the
+  by the CLI and the GUI; `--version` prints `convimgcpc version 1.3.1`, and the
   verbose banner and the GUI title label read the same constant
 - **Cobra-based CLI framework** with proper command structure
 - **Five main commands implemented:**
@@ -23,10 +23,12 @@
 - **Input formats:** PNG, JPEG, BMP, GIF support
 - **SCR input:** a `.scr` file is a CPC screen, not a bitmap: it is rendered back
   to an **indexed-color PNG** whose PLTE follows the screen's ModePal pen order.
-  The geometry comes from the payload size — 16336 bytes standard 80x200, 15872
-  underscan 64x192, 31936 overscan 96x272 — and the whole payload is rendered, so
-  an overscan dump keeps its lines past 255 instead of losing them to a 16 KB
-  read; a payload of no screen size is refused (non-zero exit, nothing written).
+  The geometry comes from the payload size — a standard 80x200 dump is 16336 to
+  16384 bytes (the layout addresses 16336 of the 16 KB screen bank it lives in),
+  15872 underscan 64x192, 31936 overscan 96x272 — and the whole payload is
+  rendered, so an overscan dump keeps its lines past 255 instead of losing them to
+  a 16 KB read; a payload of no screen size is refused (non-zero exit, nothing
+  written).
   The PNG holds the screen's own picture — one pixel per CPC pixel, one row per
   CRTC line — magnified by whole pixels so the mode's pixels come out square:
   320x200 / 256x192 / 384x272 for modes 0 and 1 and 640x400 / 512x384 / 768x544
@@ -129,7 +131,7 @@
   re-pack the raw screen
 - **Rejects raw (uncompressed) SCR input** in auto-detect with a non-zero exit
 - **Rejects unrecognized data**: LZW output that is not a recognized CPC screen
-  size (16336 / 31936 / 16000 bytes) is treated as corrupt
+  size (16336-16384 / 31936 / 16000 bytes) is treated as corrupt
 - **Rejects output names it cannot honour**: `.png`, `.jpg`, `.jpeg`, `.gif`,
   `.bmp`, `.asm` and `.dsk` outputs are refused (non-zero exit, nothing written),
   since `unpack` only writes the decompressed bytes — a `.png` full of raw screen
