@@ -875,6 +875,10 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 			method = "pks"
 		} else if len(payload) >= 4 && payload[0] == 'M' && payload[1] == 'J' && payload[2] == 'H' {
 			method = "ocp"
+		} else if _, isExport := fileio.LoadIMPDrawExport(payload); isExport {
+			// A fullscreen picture saved by iMPdraw v2 is a program, but the
+			// picture inside it is whole: unpacking writes that screen out.
+			method = "impdraw"
 		} else if strings.EqualFold(filepath.Ext(inputFile), ".cmp") {
 			// A .CMP is a compressed screen by definition, so the extension
 			// decides here and the raw-SCR guard below does not apply: a CMP
@@ -895,6 +899,24 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 
 	var outputSize int
 	switch method {
+	case "impdraw":
+		// A picture saved by iMPdraw v2: the program's own layout is read into
+		// the screen dump `convert` renders and `pack` packs, palette block
+		// included (see pkg/fileio's layout comment).
+		payload := inputData
+		if len(inputData) >= 128 && cpc.CheckAmsdos(inputData) {
+			payload = inputData[128:]
+		}
+		imp, isExport := fileio.LoadIMPDrawExport(payload)
+		if !isExport {
+			return fmt.Errorf("unpack: input file is not an iMPdraw v2 export: %s", inputFile)
+		}
+		outputBuffer = imp.Screen
+		outputSize = len(imp.Screen)
+		if verbose {
+			fmt.Printf("iMPdraw v2 export: mode %d, CPC Plus: %v\n", imp.Mode, imp.CpcPlus)
+		}
+
 	case "lzw":
 		// An LZW stream behind an AMSDOS header — a .CMP, which is what the
 		// original tool writes for a compressed screen — is decompressed
@@ -1849,6 +1871,26 @@ func convertSCRToPNG(inputFile, outputFile string, warn io.Writer, verbose bool)
 		}
 	}
 
+	// A fullscreen picture saved by iMPdraw v2 is a BASIC program that displays
+	// it: the picture, the mode and the palette are all inside the file, so it is
+	// unwrapped here into the plain dump the rest of this function reads (see
+	// pkg/fileio's layout comment). What --screen-offset points at is another
+	// container, so it wins when given.
+	if screenOffset == 0 {
+		if imp, isExport := fileio.LoadIMPDrawExport(payload); isExport {
+			payload = imp.Screen
+			if warn != nil {
+				kind := "classic"
+				if imp.CpcPlus {
+					kind = "CPC Plus"
+				}
+				fmt.Fprintf(warn, "Note: iMPdraw v2 export: mode %d, %s palette, picture from &0200\n",
+					imp.Mode, kind)
+			}
+		}
+	}
+
+	// A .CMP ("écran compacté") holds that dump compressed with the original
 	// tool's Standard method, which is the same LZW as the PKS core: depack it
 	// so the rest of this function sees a plain dump. The method is not recorded
 	// in the file, so a save made with the ZX0 or ZX1 method cannot be told apart

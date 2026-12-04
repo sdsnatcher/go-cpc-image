@@ -14,7 +14,7 @@ This creates the `cpc-image` executable in the project root.
 
 ## Global flags
 
-- `--version` - print the release version (`convimgcpc version 1.3.3`) and exit
+- `--version` - print the release version (`convimgcpc version 1.4.0`) and exit
 - `-v, --verbose` - print a banner naming the version and the details of every step
 
 ## Commands
@@ -62,6 +62,20 @@ it — and it is refused with that explanation: such a module arranges (or packs
 its picture its own way, so reading a window of it as a screen would render a
 shifted picture. When the picture *is* stored as a raw dump behind the loader,
 `--screen-offset N` names where it starts.
+
+The one program this tool does read is an **iMPdraw v2 export**: the CPC drawing
+program by AsT/iMPact saves a fullscreen picture as a BASIC program of 32k that
+displays it, and its layout is documented by its author
+(impdraw.wikidot.com/le-format-impdraw-v2). Everything the reader needs is in the
+file — the mode at `&184`, the CPC Plus flag at `&1AC`, the picture at `&0200`, and
+the palette at `&7F00` (16 pen inks, one CpcVGA letter each) or `&801` (the 33-byte
+Plus block) — so `convert` renders it in the mode and colours the file names,
+saying so on stderr, and `unpack` writes that same screen out as a
+self-describing `.SCR`. Two details the specification does not state: the picture
+sits one line below `&0200`, the first line of that region belonging to the boot
+section, and the last line the display shows is not in the file at all, so it is
+written blank. An emulator capture of `KARMA.SCR` (the corpus sample) matches the
+render on 271 of its 272 lines, pixel for pixel.
 
 The PNG holds the screen's own picture — one pixel per CPC pixel, one row per CRTC
 line — magnified by whole pixels so the mode's pixels come out square: 320x200 /

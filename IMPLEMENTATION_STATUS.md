@@ -4,7 +4,7 @@
 
 ### Core CLI Structure
 - **Version reporting:** `internal/version` holds the single version string shared
-  by the CLI and the GUI; `--version` prints `convimgcpc version 1.3.3`, and the
+  by the CLI and the GUI; `--version` prints `convimgcpc version 1.4.0`, and the
   verbose banner and the GUI title label read the same constant
 - **Cobra-based CLI framework** with proper command structure
 - **Five main commands implemented:**
@@ -30,7 +30,10 @@
   a 16 KB read; a payload of no screen size is refused (non-zero exit, nothing
   written), and one whose header loads it away from a screen address is named as a
   program (a self-displaying screen module) rather than a dump — `--screen-offset
-  N` points at a raw dump stored behind a loader.
+  N` points at a raw dump stored behind a loader. A fullscreen picture saved by
+  **iMPdraw v2** is the one such program that is read: its mode (&184), Plus flag
+  (&1AC), picture (&0200, one line lower) and palette (&7F00 letters or the &801
+  Plus block) come from the file, so it renders in its own mode and colours.
   The PNG holds the screen's own picture — one pixel per CPC pixel, one row per
   CRTC line — magnified by whole pixels so the mode's pixels come out square:
   320x200 / 256x192 / 384x272 for modes 0 and 1 and 640x400 / 512x384 / 768x544
@@ -120,7 +123,10 @@
 - **Decompression methods:** lzw, ocp, and the PKS family (pks, pksl, pks3,
   pksp, pkvl, pkvp, pkul, pku3, pkup)
 - **Auto-detection** from file header when `--method` is omitted (`PK` → pks;
-  MJH → ocp; a `.cmp` extension → lzw; otherwise lzw)
+  MJH → ocp; an iMPdraw v2 export → its own reader; a `.cmp` extension → lzw;
+  otherwise lzw). An **iMPdraw v2** export is written out as the 31936-byte
+  96x272 screen it holds, ModePal block included, so the result is a plain `.SCR`
+  this tool (and others) can read
 - **`.cmp` reading:** a headered LZW stream ("écran compacté") is decompressed
   behind its AMSDOS header, so `unpack -i screen.cmp -o screen.scr` restores the
   dump; the extension selects LZW before the raw-SCR guard, and an unsupported

@@ -1893,6 +1893,117 @@ func TestCLIConvertRefusesProgramPayload(t *testing.T) {
 	}
 }
 
+// impdrawWrap builds an iMPdraw v2 export around a 96x272 picture, the way the
+// program saves a fullscreen screen: a boot section, the picture moved one line
+// down and the 16-ink palette table behind it.
+func impdrawWrap(t *testing.T, picture []byte, mode int, inks []byte) []byte {
+	t.Helper()
+	payload := make([]byte, 32512)
+	copy(payload[6:], " iMP v2")
+	payload[0x14] = []byte{0x0E, 0x0F, 0x10}[mode]
+	copy(payload[0x1D:], []byte{0x01, 0x30, 0x02, 0x32, 0x06, 0x22, 0x07, 0x23, 0x0C, 0x0D})
+	copy(payload[0x8C:], []byte{0xC3, 0x18, 0xBB})
+	cols, lines := cpc.OverscanCols, cpc.OverscanLines
+	for line := 0; line < lines-1; line++ {
+		from := cpc.CpcAddress(line, cols, lines)
+		to := cpc.CpcAddress(line+1, cols, lines)
+		copy(payload[0x90+to:0x90+to+cols], picture[from:from+cols])
+	}
+	for i, ink := range inks {
+		payload[0x7D90+i] = fileio.CpcVGA[ink]
+	}
+	return payload
+}
+
+// TestCLIConvertIMPDrawExport pins the reading of a fullscreen picture saved by
+// iMPdraw v2: the tool unwraps the program, renders the picture in the mode the
+// export names and with the 16 inks it carries, and `unpack` writes that same
+// screen out as a self-describing .SCR.
+func TestCLIConvertIMPDrawExport(t *testing.T) {
+	inks := []byte{0, 23, 25, 10, 4, 3, 12, 15, 26, 22, 17, 14, 16, 1, 7, 13}
+
+	for _, tc := range []struct {
+		name string
+		data func(t *testing.T) []byte
+	}{
+		{"export built to the specification", func(t *testing.T) []byte {
+			return impdrawWrap(t, syntheticSCR(cpc.OverscanCols, cpc.OverscanLines, 0), 0, inks)
+		}},
+		{"the corpus' KARMA.SCR", func(t *testing.T) []byte {
+			return mustRead(t, corpusPath(t, "mode0/overscan_192x272/iMPdraw_v2/KARMA.SCR"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			inPath := filepath.Join(dir, "screen.scr")
+			data := tc.data(t)
+			if err := os.WriteFile(inPath, data, 0644); err != nil {
+				t.Fatalf("write export failed: %v", err)
+			}
+			outPath := filepath.Join(dir, "screen.png")
+
+			var stderr bytes.Buffer
+			rootCmd.SetErr(&stderr)
+			defer rootCmd.SetErr(os.Stderr)
+			resetConvertFlags(t)
+			defer resetConvertFlags(t)
+
+			rootCmd.SetArgs([]string{"convert", "-i", inPath, "-o", outPath})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("convert of an iMPdraw v2 export failed: %v", err)
+			}
+			if !strings.Contains(stderr.String(), "iMPdraw v2 export") {
+				t.Errorf("convert did not say what the file is: %q", stderr.String())
+			}
+
+			img := decodeIndexedPNG(t, outPath)
+			if got := img.Bounds(); got.Dx() != 384 || got.Dy() != 272 {
+				t.Fatalf("PNG is %dx%d, want 384x272 (a 96x272 fullscreen picture)", got.Dx(), got.Dy())
+			}
+			if len(img.Palette) != 16 {
+				t.Fatalf("palette entries = %d, want 16", len(img.Palette))
+			}
+			// The export carries the inks itself: every pen must be that ink.
+			for pen := 0; pen < 16; pen++ {
+				want := cpc.PaletteColor(int(inks[pen]), false)
+				got := palettedRGB(t, img.Palette, pen)
+				if int(got.R) != (want>>16)&0xFF || int(got.G) != (want>>8)&0xFF || int(got.B) != want&0xFF {
+					t.Errorf("pen %d colour = #%02X%02X%02X, want #%06X (a pen of the export's palette)",
+						pen, got.R, got.G, got.B, want)
+				}
+			}
+
+			// unpack writes the same screen as a .SCR that describes itself, and
+			// converting that one has to give the same picture.
+			scrPath := filepath.Join(dir, "unpacked.scr")
+			rootCmd.SetArgs([]string{"unpack", "-i", inPath, "-o", scrPath})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("unpack of an iMPdraw v2 export failed: %v", err)
+			}
+			dump := mustRead(t, scrPath)
+			if want := cpc.BitmapSize(cpc.OverscanCols, cpc.OverscanLines); len(dump) != want {
+				t.Fatalf("unpacked dump is %d bytes, want %d", len(dump), want)
+			}
+			if got := dump[cpc.OverscanModePalOffset]; got != 0 {
+				t.Errorf("unpacked ModePal mode byte = %d, want 0 (the export's mode)", got)
+			}
+			rtPath := filepath.Join(dir, "roundtrip.png")
+			rootCmd.SetArgs([]string{"convert", "-i", scrPath, "-o", rtPath})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("convert of the unpacked screen failed: %v", err)
+			}
+			rt := decodeIndexedPNG(t, rtPath)
+			for y := 0; y < 272; y++ {
+				for x := 0; x < 384; x++ {
+					if img.ColorIndexAt(x, y) != rt.ColorIndexAt(x, y) {
+						t.Fatalf("the unpacked screen renders differently at (%d,%d)", x, y)
+					}
+				}
+			}
+		})
+	}
+}
+
 // lines past 255 live past the 16 KB a loader that reads only the first half of
 // the payload would copy, so a blank lower half is the truncation signature. The
 // AMSDOS load address (&0200) is a second, independent overscan signal.
@@ -3453,7 +3564,7 @@ func TestCLIUnpackRejectsRenderedOutputFormats(t *testing.T) {
 
 // TestCLIVersionFlag verifies that --version reports the release being built.
 // The flag went missing during the import from the 1.2.0-pks tree, and the
-// string it reports must name this release (1.3.3), not the unofficial -pks
+// string it reports must name this release (1.4.0), not the unofficial -pks
 // build it replaced; the verbose banner carries the same string.
 func TestCLIVersionFlag(t *testing.T) {
 	var out bytes.Buffer
@@ -3469,8 +3580,8 @@ func TestCLIVersionFlag(t *testing.T) {
 	if got := strings.TrimSpace(out.String()); got != want {
 		t.Errorf("--version printed %q, want %q", got, want)
 	}
-	if version.Version != "1.3.3" {
-		t.Errorf("version = %q, want the released 1.3.3", version.Version)
+	if version.Version != "1.4.0" {
+		t.Errorf("version = %q, want the released 1.4.0", version.Version)
 	}
 	// -v stays the verbose shorthand: cobra drops the -v alias for --version
 	// when the shorthand is taken, and a silent `-v` (no banner) would mean the
