@@ -14,7 +14,7 @@ This creates the `cpc-image` executable in the project root.
 
 ## Global flags
 
-- `--version` - print the release version (`convimgcpc version 1.3.2`) and exit
+- `--version` - print the release version (`convimgcpc version 1.3.3`) and exit
 - `-v, --verbose` - print a banner naming the version and the details of every step
 
 ## Commands
@@ -54,6 +54,14 @@ a **non-zero exit** and nothing written, rather than guessed as a standard scree
 that is also what a file of zeros gets, whose first 128 bytes used to pass for a
 header (0 sums to a stored 0) and which used to render as a 320x200 or 256x192
 screen.
+
+A payload that is no screen size and whose header loads it somewhere other than a
+screen address (`&C000` or `&0200`) is a **program**, not a dump — a
+self-displaying screen module, which keeps its picture inside the code that shows
+it — and it is refused with that explanation: such a module arranges (or packs)
+its picture its own way, so reading a window of it as a screen would render a
+shifted picture. When the picture *is* stored as a raw dump behind the loader,
+`--screen-offset N` names where it starts.
 
 The PNG holds the screen's own picture — one pixel per CPC pixel, one row per CRTC
 line — magnified by whole pixels so the mode's pixels come out square: 320x200 /
@@ -103,6 +111,10 @@ cpc-image convert -i photo.png -o screen.scr -m 1
 - `--dither-pct` - Dithering percentage 0-100 (default: 50)
 - `-f, --format` - Output format: scr, asm, dsk, png (default: `scr`)
 - `--palette` - Lock the palette from a file: `.pal` (classic) or `.kit` (CPC Plus)
+- `--screen-offset` - Where the screen dump starts inside the payload, in bytes
+  (default: 0, the payload *is* the dump). A self-displaying screen module — a
+  program with loader code before its picture — needs it; the AMSDOS header, when
+  there is one, is stripped first, so the offset counts from the payload
 
 **Available Dithering Methods:**
 - `floyd-steinberg` - Floyd-Steinberg error diffusion

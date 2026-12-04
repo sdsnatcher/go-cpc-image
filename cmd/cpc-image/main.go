@@ -45,6 +45,7 @@ var (
 	ditherPct    int
 	format       string
 	paletteFile  string
+	screenOffset int
 
 	// Compression flags
 	compressionMethod string
@@ -200,6 +201,8 @@ func init() {
 	convertCmd.Flags().StringVarP(&format, "format", "f", "scr",
 		fmt.Sprintf("output format (%s)", strings.Join(availableFormats, ", ")))
 	convertCmd.Flags().StringVar(&paletteFile, "palette", "", "lock palette from file (.pal classic, .kit CPC Plus); also overrides the SCR palette when the input is a screen")
+	convertCmd.Flags().IntVar(&screenOffset, "screen-offset", 0,
+		"start of the screen dump inside the payload, in bytes (a self-displaying screen module carries loader code before its picture); 0 reads the payload as the dump")
 
 	convertCmd.MarkFlagRequired("input")
 
@@ -1837,7 +1840,15 @@ func convertSCRToPNG(inputFile, outputFile string, warn io.Writer, verbose bool)
 		payload, addr = p, a
 	}
 
-	// A .CMP ("écran compacté") holds that dump compressed with the original
+	// --screen-offset names a window of the dump, so a packed input has nothing
+	// to point at: say so instead of applying the offset to compressed bytes.
+	if screenOffset > 0 {
+		isPKS := len(payload) >= 2 && payload[0] == 'P' && payload[1] == 'K'
+		if isPKS || strings.EqualFold(filepath.Ext(inputFile), ".cmp") {
+			return fmt.Errorf("--screen-offset applies to a raw screen dump, not to a packed one: %s", inputFile)
+		}
+	}
+
 	// tool's Standard method, which is the same LZW as the PKS core: depack it
 	// so the rest of this function sees a plain dump. The method is not recorded
 	// in the file, so a save made with the ZX0 or ZX1 method cannot be told apart
@@ -1897,6 +1908,18 @@ func convertSCRToPNG(inputFile, outputFile string, warn io.Writer, verbose bool)
 		}
 	}
 
+	// A self-displaying screen module wraps its picture in the program that shows
+	// it: loader code before the dump and, at the very least, the palette after
+	// it. --screen-offset says where in the payload that dump starts; what
+	// follows it is none of this tool's business, so the window is the screen
+	// that fits there and nothing is guessed.
+	if screenOffset > 0 {
+		if screenOffset >= len(payload) {
+			return fmt.Errorf("--screen-offset %d is past the %d-byte payload of %s", screenOffset, len(payload), inputFile)
+		}
+		payload = payload[screenOffset:]
+	}
+
 	// The geometry follows from the payload size: a 15872-byte underscan dump
 	// addresses its pixels differently from the standard 80x200 one, and a
 	// 31936-byte overscan dump does not fit that layout at all. A standard dump
@@ -1906,6 +1929,16 @@ func convertSCRToPNG(inputFile, outputFile string, warn io.Writer, verbose bool)
 	// read as a standard one.
 	numCol, numLig, known := scrGeometry(len(payload))
 	if !known {
+		// A header that loads its payload at something other than a screen
+		// address describes a program, not a screen: the file is a
+		// self-displaying screen module, whose picture the code it carries
+		// arranges (or packs) its own way. That cannot be read as a screen, and
+		// guessing an offset renders a shifted picture, so say what the file is
+		// and leave the window to the caller.
+		if addr != 0 && addr != 0xC000 && addr != 0x0200 {
+			return fmt.Errorf("unrecognized SCR payload size: %d bytes — its AMSDOS header loads it at &%04X, not at a screen address (&C000 or &0200), so this is a program, not a screen dump: a self-displaying screen module keeps its picture inside the code that shows it, and that picture cannot be read from the file as a screen; if a raw dump does sit in there, --screen-offset names where it starts: %s",
+				len(payload), addr, inputFile)
+		}
 		return fmt.Errorf("unrecognized SCR payload size: %d bytes (an 80x200 screen dump is %d-%d bytes — %d of picture in a %d-byte screen bank — %d for 64x192 underscan or %d for 96x272 overscan)",
 			len(payload),
 			cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines), cpc.ScreenBankSize,

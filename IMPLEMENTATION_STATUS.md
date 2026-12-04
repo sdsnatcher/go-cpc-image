@@ -4,7 +4,7 @@
 
 ### Core CLI Structure
 - **Version reporting:** `internal/version` holds the single version string shared
-  by the CLI and the GUI; `--version` prints `convimgcpc version 1.3.2`, and the
+  by the CLI and the GUI; `--version` prints `convimgcpc version 1.3.3`, and the
   verbose banner and the GUI title label read the same constant
 - **Cobra-based CLI framework** with proper command structure
 - **Five main commands implemented:**
@@ -28,7 +28,9 @@
   15872 underscan 64x192, 31936 overscan 96x272 — and the whole payload is
   rendered, so an overscan dump keeps its lines past 255 instead of losing them to
   a 16 KB read; a payload of no screen size is refused (non-zero exit, nothing
-  written).
+  written), and one whose header loads it away from a screen address is named as a
+  program (a self-displaying screen module) rather than a dump — `--screen-offset
+  N` points at a raw dump stored behind a loader.
   The PNG holds the screen's own picture — one pixel per CPC pixel, one row per
   CRTC line — magnified by whole pixels so the mode's pixels come out square:
   320x200 / 256x192 / 384x272 for modes 0 and 1 and 640x400 / 512x384 / 768x544

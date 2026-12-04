@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1798,7 +1799,100 @@ func TestCLIConvertRealBankScreens(t *testing.T) {
 	}
 }
 
-// TestCLIConvertOverscanSCRToPNG renders a synthetic overscan dump in full: the
+// TestCLIConvertScreenOffsetBehindALoader verifies the escape hatch for a module
+// that does keep its picture as a raw dump: --screen-offset says where the dump
+// starts, and what comes before it (the loader) is left out of the window. Without
+// it the file is refused, since loader + dump is no screen size.
+func TestCLIConvertScreenOffsetBehindALoader(t *testing.T) {
+	dump := syntheticSCR(cpc.OverscanCols, cpc.OverscanLines, 0)
+	const loader = 100
+	module := append(bytes.Repeat([]byte{0xAA}, loader), dump...)
+
+	dir := t.TempDir()
+	modulePath := filepath.Join(dir, "module.scr")
+	if err := os.WriteFile(modulePath, module, 0644); err != nil {
+		t.Fatalf("write module failed: %v", err)
+	}
+	plainPath := filepath.Join(dir, "plain.scr")
+	if err := os.WriteFile(plainPath, dump, 0644); err != nil {
+		t.Fatalf("write dump failed: %v", err)
+	}
+
+	rootCmd.SetArgs([]string{"convert", "-i", modulePath, "-o", filepath.Join(dir, "module.png")})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("convert read loader + dump as a screen without --screen-offset")
+	}
+
+	resetConvertFlags(t)
+	defer resetConvertFlags(t)
+	rootCmd.SetArgs([]string{"convert", "-i", modulePath, "-o", filepath.Join(dir, "module.png"),
+		"--screen-offset", strconv.Itoa(loader)})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("convert with --screen-offset failed: %v", err)
+	}
+	resetConvertFlags(t)
+	rootCmd.SetArgs([]string{"convert", "-i", plainPath, "-o", filepath.Join(dir, "plain.png")})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("convert of the bare dump failed: %v", err)
+	}
+
+	fromModule := decodeIndexedPNG(t, filepath.Join(dir, "module.png"))
+	fromPlain := decodeIndexedPNG(t, filepath.Join(dir, "plain.png"))
+	if fromModule.Bounds() != fromPlain.Bounds() {
+		t.Fatalf("PNG sizes differ: %v vs %v", fromModule.Bounds(), fromPlain.Bounds())
+	}
+	for y := fromModule.Bounds().Min.Y; y < fromModule.Bounds().Max.Y; y++ {
+		for x := fromModule.Bounds().Min.X; x < fromModule.Bounds().Max.X; x++ {
+			if fromModule.ColorIndexAt(x, y) != fromPlain.ColorIndexAt(x, y) {
+				t.Fatalf("the dump behind the loader differs from the bare one at (%d,%d)", x, y)
+			}
+		}
+	}
+
+	// An offset past the payload says so, and one on a packed input is refused
+	// rather than applied to compressed bytes.
+	rootCmd.SetArgs([]string{"convert", "-i", modulePath, "-o", filepath.Join(dir, "x.png"),
+		"--screen-offset", "999999"})
+	if err := rootCmd.Execute(); err == nil || !strings.Contains(err.Error(), "--screen-offset") {
+		t.Errorf("an offset past the payload should name --screen-offset, got: %v", err)
+	}
+}
+
+// TestCLIConvertRefusesProgramPayload pins the reading of a file whose AMSDOS
+// header loads it somewhere other than a screen address: it is a program — the
+// self-displaying screen module KARMA.SCR is one — and its picture is arranged by
+// the code it carries, so it cannot be rendered as a screen. The refusal names
+// that, and the --screen-offset escape hatch, instead of only a payload size.
+func TestCLIConvertRefusesProgramPayload(t *testing.T) {
+	// A loader-shaped payload: not a screen size, and behind a header that loads
+	// at &0170 the way KARMA.SCR's does.
+	payload := append(bytes.Repeat([]byte{0xF3, 0x21, 0x8D, 0x01}, 90), 0, 0, 0, 0)
+	file := amsdosWrap(t, payload, 0x0170)
+
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "module.scr")
+	if err := os.WriteFile(inPath, file, 0644); err != nil {
+		t.Fatalf("write module failed: %v", err)
+	}
+	outPath := filepath.Join(dir, "module.png")
+
+	resetConvertFlags(t)
+	defer resetConvertFlags(t)
+	rootCmd.SetArgs([]string{"convert", "-i", inPath, "-o", outPath})
+	err := rootCmd.Execute()
+	if err == nil {
+		t.Fatal("convert accepted a program as a screen")
+	}
+	for _, want := range []string{"program, not a screen dump", "--screen-offset"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal does not mention %q: %v", want, err)
+		}
+	}
+	if _, serr := os.Stat(outPath); serr == nil {
+		t.Error("a PNG was written for a program payload")
+	}
+}
+
 // lines past 255 live past the 16 KB a loader that reads only the first half of
 // the payload would copy, so a blank lower half is the truncation signature. The
 // AMSDOS load address (&0200) is a second, independent overscan signal.
@@ -2262,6 +2356,11 @@ func resetConvertFlags(t *testing.T) {
 	}
 	if err := convertCmd.Flags().Set("scale", "1"); err != nil {
 		t.Fatalf("reset --scale failed: %v", err)
+	}
+	// --screen-offset only means anything on a raw dump, and a leaked value
+	// would point every later SCR at the wrong window.
+	if err := convertCmd.Flags().Set("screen-offset", "0"); err != nil {
+		t.Fatalf("reset --screen-offset failed: %v", err)
 	}
 	// `-f png` with a bitmap input goes through the (unimplemented) PNG writer,
 	// so leaking it would break later PNG -> SCR tests.
@@ -3354,7 +3453,7 @@ func TestCLIUnpackRejectsRenderedOutputFormats(t *testing.T) {
 
 // TestCLIVersionFlag verifies that --version reports the release being built.
 // The flag went missing during the import from the 1.2.0-pks tree, and the
-// string it reports must name this release (1.3.2), not the unofficial -pks
+// string it reports must name this release (1.3.3), not the unofficial -pks
 // build it replaced; the verbose banner carries the same string.
 func TestCLIVersionFlag(t *testing.T) {
 	var out bytes.Buffer
@@ -3370,8 +3469,8 @@ func TestCLIVersionFlag(t *testing.T) {
 	if got := strings.TrimSpace(out.String()); got != want {
 		t.Errorf("--version printed %q, want %q", got, want)
 	}
-	if version.Version != "1.3.2" {
-		t.Errorf("version = %q, want the released 1.3.2", version.Version)
+	if version.Version != "1.3.3" {
+		t.Errorf("version = %q, want the released 1.3.3", version.Version)
 	}
 	// -v stays the verbose shorthand: cobra drops the -v alias for --version
 	// when the shorthand is taken, and a silent `-v` (no banner) would mean the
