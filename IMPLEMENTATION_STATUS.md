@@ -4,7 +4,7 @@
 
 ### Core CLI Structure
 - **Version reporting:** `internal/version` holds the single version string shared
-  by the CLI and the GUI; `--version` prints `convimgcpc version 1.4.0`, and the
+  by the CLI and the GUI; `--version` prints `convimgcpc version 1.5.0`, and the
   verbose banner and the GUI title label read the same constant
 - **Cobra-based CLI framework** with proper command structure
 - **Five main commands implemented:**
@@ -118,6 +118,10 @@
 - **File size statistics**
 - **Rejects already-compressed input** (PKS/OCP signatures and the compressed
   extensions `.zx0`/`.zx1`/`.lzw`/`.pks`/`.cmp`, rejected unconditionally)
+- **Packs the screen a container holds:** an iMPdraw v2 export is unwrapped first,
+  so the stream is the 96x272 picture and `--method pks` names **PKVL** (the
+  variant of that geometry) instead of a bogus 80x200 one; a column-major variant
+  (`pksl`/`pkul`) whose screen geometry does not match the input is refused
 
 #### Unpack Command ✅
 - **Decompression methods:** lzw, ocp, and the PKS family (pks, pksl, pks3,

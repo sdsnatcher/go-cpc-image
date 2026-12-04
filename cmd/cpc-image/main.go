@@ -615,6 +615,17 @@ func runPack(cmd *cobra.Command, args []string) error {
 	}
 	packedInputSize := len(bitmap)
 
+	// A screen wrapped in a container this tool reads is unwrapped before
+	// anything is compressed: what gets packed is the picture, not the program
+	// that displays it. The picture of an iMPdraw v2 export lives at &0200, which
+	// is also what tells the PKS detection that this is an overscan screen.
+	if screen, format, info := fileio.ReadScreen(bitmap); format != fileio.ScreenRaw {
+		bitmap = screen
+		amsAddr = 0x0200
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s: mode %d, %s palette — unwrapping the %dx%d picture\n",
+			format, info.Mode, paletteKind(info.CpcPlus), cpc.OverscanCols, cpc.OverscanLines)
+	}
+
 	var outputSize int
 	switch compressionMethod {
 	case "pks", "pksl", "pks3", "pksp", "pkvl", "pkvp", "pkul", "pku3", "pkup":
@@ -663,6 +674,20 @@ func runPack(cmd *cobra.Command, args []string) error {
 					fmt.Fprintf(cmd.ErrOrStderr(),
 						"WARNING: no PKS variant signals found in input; falling back to %s\n",
 						pksVariantName(variant))
+				}
+			}
+		}
+
+		// The column-major variants lift the picture out of the dump with the
+		// addresses of the screen they name, so a screen of another geometry
+		// would lose bytes read from the wrong places — a 96x272 picture packed
+		// as PKSL keeps 16000 of its 31936, and no reader can restore that.
+		// Refuse it instead, and say which variants the geometry does name.
+		if pksColumnMajorPayload(variant) {
+			if cols, lines, known := scrGeometry(len(bitmap)); known {
+				if vc, vl := pksVariantScreen(variant); vc != cols || vl != lines {
+					return fmt.Errorf("pack: %s stores the column-major pixels of a %dx%d screen, but the input is a %dx%d dump (%d bytes): name the variant that matches it (pkul/pku3/pkup for 64x192, pkvl/pkvp for 96x272) or use a dump variant",
+						pksVariantName(variant), vc, vl, cols, lines, len(bitmap))
 				}
 			}
 		}
@@ -875,7 +900,7 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 			method = "pks"
 		} else if len(payload) >= 4 && payload[0] == 'M' && payload[1] == 'J' && payload[2] == 'H' {
 			method = "ocp"
-		} else if _, isExport := fileio.LoadIMPDrawExport(payload); isExport {
+		} else if _, format, _ := fileio.ReadScreen(payload); format != fileio.ScreenRaw {
 			// A fullscreen picture saved by iMPdraw v2 is a program, but the
 			// picture inside it is whole: unpacking writes that screen out.
 			method = "impdraw"
@@ -907,14 +932,14 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 		if len(inputData) >= 128 && cpc.CheckAmsdos(inputData) {
 			payload = inputData[128:]
 		}
-		imp, isExport := fileio.LoadIMPDrawExport(payload)
-		if !isExport {
+		screen, format, info := fileio.ReadScreen(payload)
+		if format != fileio.ScreenIMPDraw {
 			return fmt.Errorf("unpack: input file is not an iMPdraw v2 export: %s", inputFile)
 		}
-		outputBuffer = imp.Screen
-		outputSize = len(imp.Screen)
+		outputBuffer = screen
+		outputSize = len(screen)
 		if verbose {
-			fmt.Printf("iMPdraw v2 export: mode %d, CPC Plus: %v\n", imp.Mode, imp.CpcPlus)
+			fmt.Printf("%s: mode %d, CPC Plus: %v\n", format, info.Mode, info.CpcPlus)
 		}
 
 	case "lzw":
@@ -1354,6 +1379,14 @@ func pksScreenMode(bitmap []byte, overscan bool) int {
 		return 0
 	}
 	return int(bitmap[off]) & 0x03
+}
+
+// paletteKind names the palette a screen carries, for the notes a reader prints.
+func paletteKind(plus bool) string {
+	if plus {
+		return "CPC Plus"
+	}
+	return "classic"
 }
 
 // pksVariantName returns a human-readable name for a PKS variant.
@@ -1877,15 +1910,12 @@ func convertSCRToPNG(inputFile, outputFile string, warn io.Writer, verbose bool)
 	// pkg/fileio's layout comment). What --screen-offset points at is another
 	// container, so it wins when given.
 	if screenOffset == 0 {
-		if imp, isExport := fileio.LoadIMPDrawExport(payload); isExport {
-			payload = imp.Screen
+		screen, format, info := fileio.ReadScreen(payload)
+		if format != fileio.ScreenRaw {
+			payload = screen
 			if warn != nil {
-				kind := "classic"
-				if imp.CpcPlus {
-					kind = "CPC Plus"
-				}
-				fmt.Fprintf(warn, "Note: iMPdraw v2 export: mode %d, %s palette, picture from &0200\n",
-					imp.Mode, kind)
+				fmt.Fprintf(warn, "Note: %s: mode %d, %s palette, picture from &0200\n",
+					format, info.Mode, paletteKind(info.CpcPlus))
 			}
 		}
 	}

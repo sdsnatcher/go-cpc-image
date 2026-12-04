@@ -14,7 +14,7 @@ This creates the `cpc-image` executable in the project root.
 
 ## Global flags
 
-- `--version` - print the release version (`convimgcpc version 1.4.0`) and exit
+- `--version` - print the release version (`convimgcpc version 1.5.0`) and exit
 - `-v, --verbose` - print a banner naming the version and the details of every step
 
 ## Commands
@@ -76,6 +76,13 @@ sits one line below `&0200`, the first line of that region belonging to the boot
 section, and the last line the display shows is not in the file at all, so it is
 written blank. An emulator capture of `KARMA.SCR` (the corpus sample) matches the
 render on 271 of its 272 lines, pixel for pixel.
+
+Reading is all this tool does with that container: there is no `-f impdraw`. What
+`pack` writes is the **picture**, not the program around it — `pack -i KARMA.SCR
+--method pks` unwraps the export and compresses the 96x272 screen in the PK*
+variant that geometry names (**PKVL**, 31936 bytes), so the result reads back
+anywhere; `--method pksl` is refused for it, since PKSL stores the column-major
+pixels of an 80x200 screen and would keep 16000 of the 31936 bytes.
 
 The PNG holds the screen's own picture — one pixel per CPC pixel, one row per CRTC
 line — magnified by whole pixels so the mode's pixels come out square: 320x200 /
@@ -214,6 +221,13 @@ rendered to — not to a `.scr` output, which has one size.
 ### pack - Compress binary files
 
 Compress binary files using various compression algorithms.
+
+A screen file is compressed as the screen it holds: an AMSDOS header is stripped,
+and a container this tool reads — an **iMPdraw v2 export** — is unwrapped first, so
+the packed stream is the picture and not the program that displays it (`--method
+pks` then picks the PK* variant that geometry names: PKVL for a 96x272 picture, not
+the 80x200 PKSL). A column-major variant whose screen geometry does not match the
+input is refused rather than filled with bytes read from the wrong addresses.
 
 **Basic Usage:**
 ```bash

@@ -2000,6 +2000,53 @@ func TestCLIConvertIMPDrawExport(t *testing.T) {
 					}
 				}
 			}
+
+			// pack drops the container: what it writes is the picture, in the PK*
+			// variant the geometry names — PKVL for a 96x272 screen, never the
+			// 32512 bytes of the program around it.
+			defer func() {
+				if err := packCmd.Flags().Set("method", "zx0"); err != nil {
+					t.Fatalf("reset --method failed: %v", err)
+				}
+			}()
+			pksPath := filepath.Join(dir, "screen.pks")
+			rootCmd.SetArgs([]string{"pack", "-i", inPath, "-o", pksPath, "--method", "pks"})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("pack of an iMPdraw v2 export failed: %v", err)
+			}
+			packed := mustRead(t, pksPath)
+			if !cpc.CheckAmsdos(packed) {
+				t.Fatal("packed file is missing a valid AMSDOS header")
+			}
+			header, herr := compress.ParsePKSHeader(packed[128:])
+			if herr != nil {
+				t.Fatalf("ParsePKSHeader failed: %v", herr)
+			}
+			if header.Variant != compress.PKVL {
+				t.Errorf("packed variant = %s, want PKVL (the variant a 96x272 screen names)",
+					pksVariantName(header.Variant))
+			}
+			fromPKS := filepath.Join(dir, "frompks.scr")
+			rootCmd.SetArgs([]string{"unpack", "-i", pksPath, "-o", fromPKS})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("unpack of the packed export failed: %v", err)
+			}
+			if got, want := len(mustRead(t, fromPKS)), cpc.BitmapSize(cpc.OverscanCols, cpc.OverscanLines); got != want {
+				t.Errorf("the packed export restores %d bytes, want the %d of the picture alone", got, want)
+			}
+
+			// A column-major variant names another geometry: packing this screen
+			// as PKSL would keep 16000 of its 31936 bytes, so it is refused.
+			rootCmd.SetArgs([]string{"pack", "-i", inPath, "-o", filepath.Join(dir, "bad.pks"), "--method", "pksl"})
+			err := rootCmd.Execute()
+			if err == nil {
+				t.Fatal("pack accepted PKSL for a 96x272 screen")
+			}
+			for _, want := range []string{"PKSL", "96x272"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal does not mention %q: %v", want, err)
+				}
+			}
 		})
 	}
 }
@@ -3564,7 +3611,7 @@ func TestCLIUnpackRejectsRenderedOutputFormats(t *testing.T) {
 
 // TestCLIVersionFlag verifies that --version reports the release being built.
 // The flag went missing during the import from the 1.2.0-pks tree, and the
-// string it reports must name this release (1.4.0), not the unofficial -pks
+// string it reports must name this release (1.5.0), not the unofficial -pks
 // build it replaced; the verbose banner carries the same string.
 func TestCLIVersionFlag(t *testing.T) {
 	var out bytes.Buffer
@@ -3580,8 +3627,8 @@ func TestCLIVersionFlag(t *testing.T) {
 	if got := strings.TrimSpace(out.String()); got != want {
 		t.Errorf("--version printed %q, want %q", got, want)
 	}
-	if version.Version != "1.4.0" {
-		t.Errorf("version = %q, want the released 1.4.0", version.Version)
+	if version.Version != "1.5.0" {
+		t.Errorf("version = %q, want the released 1.5.0", version.Version)
 	}
 	// -v stays the verbose shorthand: cobra drops the -v alias for --version
 	// when the shorthand is taken, and a silent `-v` (no banner) would mean the
