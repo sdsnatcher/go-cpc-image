@@ -14,7 +14,7 @@ This creates the `cpc-image` executable in the project root.
 
 ## Global flags
 
-- `--version` - print the release version (`convimgcpc version 1.5.0`) and exit
+- `--version` - print the release version (`convimgcpc version 1.5.1`) and exit
 - `-v, --verbose` - print a banner naming the version and the details of every step
 
 ## Commands
@@ -46,10 +46,12 @@ an underscan 64x192 screen, and a 31936-byte one an **overscan** 96x272 screen
 (mode byte and palette at `&600`) whose lines past 255 live in the second half of
 the file. Those windows do not overlap, so a payload size names one geometry. A
 leading AMSDOS header is stripped with the same rule `pack` uses: a header that
-validates, or one whose fields describe a whole screen even when its checksum or
-its name does not hold up — a stray control byte in the name is reported, not
-rendered as picture data — and a header with a problem is reported on stderr
-before the file is read as it is. A payload of none of those sizes is refused with
+validates, one whose checksum holds up even when a field does not — a stray control
+byte in the name (`RICK1.SCR` reads `"RICK\x11"`) or a length that stops at the
+last 128-byte block, the stored bytes carrying the padding — or one whose fields
+describe a whole screen. What is wrong with the header is reported on stderr, and
+the 128 bytes are never rendered as picture data. A payload of none of those sizes
+is refused with
 a **non-zero exit** and nothing written, rather than guessed as a standard screen:
 that is also what a file of zeros gets, whose first 128 bytes used to pass for a
 header (0 sums to a stored 0) and which used to render as a 320x200 or 256x192

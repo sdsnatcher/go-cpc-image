@@ -4,7 +4,7 @@
 
 ### Core CLI Structure
 - **Version reporting:** `internal/version` holds the single version string shared
-  by the CLI and the GUI; `--version` prints `convimgcpc version 1.5.0`, and the
+  by the CLI and the GUI; `--version` prints `convimgcpc version 1.5.1`, and the
   verbose banner and the GUI title label read the same constant
 - **Cobra-based CLI framework** with proper command structure
 - **Five main commands implemented:**
@@ -23,6 +23,9 @@
 - **Input formats:** PNG, JPEG, BMP, GIF support
 - **SCR input:** a `.scr` file is a CPC screen, not a bitmap: it is rendered back
   to an **indexed-color PNG** whose PLTE follows the screen's ModePal pen order.
+  An AMSDOS header is recognised from its checksum even when a field is damaged (a
+  stray control byte in the name, a length that stops at the last 128-byte block),
+  so those files read as the screens they are.
   The geometry comes from the payload size — a standard 80x200 dump is 16336 to
   16384 bytes (the layout addresses 16336 of the 16 KB screen bank it lives in),
   15872 underscan 64x192, 31936 overscan 96x272 — and the whole payload is

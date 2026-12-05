@@ -258,11 +258,23 @@ func AmsdosIssues(entete []byte, payloadLen int) []string {
 // "header" — and the fields alone are not enough either, because a checksum
 // that disagrees means the header cannot be trusted to describe its file.
 func CheckAmsdos(entete []byte) bool {
-	if len(entete) < 128 {
+	if !AmsdosFieldsPlausible(entete) {
 		return false
 	}
 
-	if !AmsdosFieldsPlausible(entete) {
+	return AmsdosChecksumOK(entete)
+}
+
+// AmsdosChecksumOK reports whether the checksum stored in a 128-byte prefix
+// matches the prefix's own bytes. It is the half of CheckAmsdos that says "a
+// writer completed this header", on its own and deliberately: a header whose
+// checksum holds up is that writer's description of the file even when a field is
+// damaged — a stray control byte in the name (RICK1.SCR reads "RICK\x11") is a
+// copy artefact, and refusing the header over it is what turns those files into
+// unreadable ones. A caller that uses it on its own has to say what else it
+// requires of the fields.
+func AmsdosChecksumOK(entete []byte) bool {
+	if len(entete) < 128 {
 		return false
 	}
 

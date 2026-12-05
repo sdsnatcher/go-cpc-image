@@ -2051,6 +2051,90 @@ func TestCLIConvertIMPDrawExport(t *testing.T) {
 	}
 }
 
+// TestCLIConvertDamagedHeaderName pins the header RICK1.SCR carries: a stray
+// control byte where the name's padding belongs, and a length field that stops at
+// the last AMSDOS block, so the stored bytes carry the padding. The checksum holds
+// up, which makes the prefix the writer's own description of the file — reading
+// those 128 bytes as picture data instead is what used to make the file
+// unreadable, whether it holds a packed screen or a bare dump.
+func TestCLIConvertDamagedHeaderName(t *testing.T) {
+	dump := mkRawSCR(cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines))
+	pal := []byte{1, 0, 1, 2, 3, 6, 9, 10, 11, 12, 15, 18, 19, 20, 24, 25, 26}
+	columnMajor := cpc.ScreenToColumnMajor(dump, cpc.StandardCols, cpc.StandardLines)
+	buf := make([]byte, len(columnMajor)*2+1024)
+	packedLen, perr := compress.NewCompressor().PKS().PackPKS(columnMajor, len(columnMajor), buf, compress.PKSL, pal)
+	if perr != nil {
+		t.Fatalf("PackPKS failed: %v", perr)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		packed  bool
+	}{
+		{"a PKS screen", buf[:packedLen], true},
+		{"a raw 80x200 dump", dump, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The header names the payload's real length — the block padding is
+			// not part of it — and carries the stray byte in its name.
+			hdr := cpc.CreeEntete("RICK1.SCR", 0xC000, uint16(len(tc.payload)), 0xC7D0)
+			hdr.FileName[4] = 0x11
+			hdr.CheckSum = uint16(cpc.CalcCheckSumStruct(hdr))
+			hdrBytes, herr := cpc.AmsdosToByte(hdr)
+			if herr != nil {
+				t.Fatalf("AmsdosToByte failed: %v", herr)
+			}
+			file := append(hdrBytes, tc.payload...)
+			for len(file)%128 != 0 {
+				file = append(file, 0)
+			}
+
+			dir := t.TempDir()
+			inPath := filepath.Join(dir, "RICK1.SCR")
+			if err := os.WriteFile(inPath, file, 0644); err != nil {
+				t.Fatalf("write screen failed: %v", err)
+			}
+
+			resetConvertFlags(t)
+			defer resetConvertFlags(t)
+			outPath := filepath.Join(dir, "out.png")
+			rootCmd.SetArgs([]string{"convert", "-i", inPath, "-o", outPath})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("convert of a screen behind a damaged header failed: %v", err)
+			}
+			img := decodeIndexedPNG(t, outPath)
+			if got := img.Bounds(); got.Dx() != 320 || got.Dy() != 200 {
+				t.Errorf("PNG is %dx%d, want 320x200", got.Dx(), got.Dy())
+			}
+
+			if !tc.packed {
+				// A raw dump has nothing to unpack — the command says so, by
+				// design — so only the render applies.
+				return
+			}
+
+			scrPath := filepath.Join(dir, "out.scr")
+			rootCmd.SetArgs([]string{"unpack", "-i", inPath, "-o", scrPath})
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("unpack of the same file failed: %v", err)
+			}
+			if got, want := len(mustRead(t, scrPath)), cpc.BitmapSize(cpc.StandardCols, cpc.StandardLines); got != want {
+				t.Errorf("unpacked dump is %d bytes, want %d", got, want)
+			}
+
+			// pack still sees the PKS payload behind that header, instead of
+			// compressing the packed stream again.
+			rootCmd.SetArgs([]string{"pack", "-i", inPath, "-o", filepath.Join(dir, "out.zx0"), "--method", "zx0"})
+			err := rootCmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), "already PKS-compressed") {
+				t.Errorf("pack should see the PKS payload behind the header, got: %v", err)
+			}
+		})
+	}
+}
+
+// TestCLIConvertOverscanSCRToPNG renders a synthetic overscan dump in full: the
 // lines past 255 live past the 16 KB a loader that reads only the first half of
 // the payload would copy, so a blank lower half is the truncation signature. The
 // AMSDOS load address (&0200) is a second, independent overscan signal.
@@ -3611,7 +3695,7 @@ func TestCLIUnpackRejectsRenderedOutputFormats(t *testing.T) {
 
 // TestCLIVersionFlag verifies that --version reports the release being built.
 // The flag went missing during the import from the 1.2.0-pks tree, and the
-// string it reports must name this release (1.5.0), not the unofficial -pks
+// string it reports must name this release (1.5.1), not the unofficial -pks
 // build it replaced; the verbose banner carries the same string.
 func TestCLIVersionFlag(t *testing.T) {
 	var out bytes.Buffer
@@ -3627,8 +3711,8 @@ func TestCLIVersionFlag(t *testing.T) {
 	if got := strings.TrimSpace(out.String()); got != want {
 		t.Errorf("--version printed %q, want %q", got, want)
 	}
-	if version.Version != "1.5.0" {
-		t.Errorf("version = %q, want the released 1.5.0", version.Version)
+	if version.Version != "1.5.1" {
+		t.Errorf("version = %q, want the released 1.5.1", version.Version)
 	}
 	// -v stays the verbose shorthand: cobra drops the -v alias for --version
 	// when the shorthand is taken, and a silent `-v` (no banner) would mean the

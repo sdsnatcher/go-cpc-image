@@ -398,6 +398,39 @@ func reChecksum(hdr []byte) {
 	hdr[0x44] = byte(sum >> 8)
 }
 
+// TestAmsdosChecksumOK pins the half of the header test a reader may use on its
+// own: the checksum says a writer completed the header, whatever state its name is
+// in. CheckAmsdos keeps rejecting a damaged name (see above) — the screen reader
+// is the caller that takes the checksum on its own, because a stray byte in a name
+// is a copy artefact, and reading 128 header bytes as picture data over it is what
+// makes a file unreadable.
+func TestAmsdosChecksumOK(t *testing.T) {
+	hdr := validHeader(t)
+	if !AmsdosChecksumOK(hdr) {
+		t.Error("a header written by CreeEntete failed the checksum test")
+	}
+
+	corrupt := append([]byte{}, hdr...)
+	corrupt[0x43] ^= 0xFF
+	if AmsdosChecksumOK(corrupt) {
+		t.Error("a corrupted checksum passed")
+	}
+
+	damagedName := append([]byte{}, hdr...)
+	damagedName[0x05] = 0x11 // the stray byte RICK1.SCR carries
+	reChecksum(damagedName)
+	if !AmsdosChecksumOK(damagedName) {
+		t.Error("a header with a stray name byte and a matching checksum failed the checksum test")
+	}
+	if CheckAmsdos(damagedName) {
+		t.Error("a stray name byte must still keep CheckAmsdos strict")
+	}
+
+	if AmsdosChecksumOK(hdr[:100]) {
+		t.Error("a short prefix passed the checksum test")
+	}
+}
+
 // TestAmsdosHeaderPlausibility pins the field tests that keep a run of bytes
 // from being taken for an AMSDOS header: 128 zero bytes satisfy a checksum
 // comparison (0 sums to a stored 0) but have no name, and a header whose name

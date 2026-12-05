@@ -482,6 +482,18 @@ func screenAmsdosPayload(data []byte) ([]byte, uint16, bool) {
 		return data[128:], ent.Address, true
 	}
 
+	// A header whose checksum holds up is the writer's own description of the
+	// file even when a field is damaged: a stray control byte sits in RICK1.SCR's
+	// name ("RICK\x11"), and a length that stops at the last AMSDOS block is the
+	// normal way of storing one, the block being padded out to 128. Reading those
+	// 128 bytes as picture data is what would make the tool fragile, so the
+	// binary file type and the screen load address decide here, not a printable
+	// name: a random prefix that is not a header has to match the checksum, hold
+	// file type 2 and carry one of the two screen addresses to be taken for one.
+	if cpc.AmsdosChecksumOK(data) && ent.FileType == 2 && isScreenAddress(ent.Address) {
+		return data[128:], ent.Address, true
+	}
+
 	// Lenient path: binary file type, a length that matches the file, a screen
 	// load address and a payload of a size a CPC screen can have. The type byte
 	// alone (2 out of 256 values) is what keeps picture data from being read as
@@ -490,13 +502,30 @@ func screenAmsdosPayload(data []byte) ([]byte, uint16, bool) {
 	if ent.FileType != 2 || int(ent.Length) != payload {
 		return nil, 0, false
 	}
-	if ent.Address != 0xC000 && ent.Address != 0x0200 {
+	if !isScreenAddress(ent.Address) {
 		return nil, 0, false
 	}
 	if !isKnownScreenSize(payload) {
 		return nil, 0, false
 	}
 	return data[128:], ent.Address, true
+}
+
+// isScreenAddress reports whether addr is one a CPC screen dump loads at: &C000
+// for a standard picture, &0200 for an overscan one.
+func isScreenAddress(addr uint16) bool {
+	return addr == 0xC000 || addr == 0x0200
+}
+
+// screenPayload strips the AMSDOS header of a screen file with the same reading
+// convert and pack use — the lenient one, which tolerates a damaged name and the
+// block padding of the stored bytes — or returns data as it is when the prefix is
+// no header.
+func screenPayload(data []byte) []byte {
+	if p, _, ok := screenAmsdosPayload(data); ok {
+		return p
+	}
+	return data
 }
 
 // amsdosNote says what is wrong with the 128-byte prefix of data when that
@@ -575,12 +604,9 @@ func runPack(cmd *cobra.Command, args []string) error {
 	// a non-zero exit code instead (shell-script friendly).
 
 	// Content-signature checks first: PKS ("PK…") and OCP ("MJH") have reliable
-	// magics. PKS files also carry a valid AMSDOS header, so it is stripped
-	// before inspecting the payload.
-	payloadCheck := inputData
-	if len(inputData) >= 128 && cpc.CheckAmsdos(inputData) {
-		payloadCheck = inputData[128:]
-	}
+	// magics. PKS files also carry an AMSDOS header, which is stripped with the
+	// same reading the rest of the tool uses before inspecting the payload.
+	payloadCheck := screenPayload(inputData)
 	if _, perr := compress.ParsePKSHeader(payloadCheck); perr == nil {
 		return fmt.Errorf("pack: input file is already PKS-compressed: %s", inputFile)
 	}
@@ -889,12 +915,9 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 	if cmd.Flags().Changed("method") && compressionMethod != "" {
 		method = strings.ToLower(compressionMethod)
 	} else {
-		// Auto-detection: strip a valid AMSDOS header before inspecting the
-		// payload signatures.
-		payload := inputData
-		if len(inputData) >= 128 && cpc.CheckAmsdos(inputData) {
-			payload = inputData[128:]
-		}
+		// Auto-detection: strip the AMSDOS header of a screen file before
+		// inspecting the payload signatures.
+		payload := screenPayload(inputData)
 		// PKS signature ("PK…") → auto-detected.
 		if len(payload) >= 4 && payload[0] == 'P' && payload[1] == 'K' {
 			method = "pks"
@@ -928,11 +951,7 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 		// A picture saved by iMPdraw v2: the program's own layout is read into
 		// the screen dump `convert` renders and `pack` packs, palette block
 		// included (see pkg/fileio's layout comment).
-		payload := inputData
-		if len(inputData) >= 128 && cpc.CheckAmsdos(inputData) {
-			payload = inputData[128:]
-		}
-		screen, format, info := fileio.ReadScreen(payload)
+		screen, format, info := fileio.ReadScreen(screenPayload(inputData))
 		if format != fileio.ScreenIMPDraw {
 			return fmt.Errorf("unpack: input file is not an iMPdraw v2 export: %s", inputFile)
 		}
@@ -947,12 +966,9 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 		// original tool writes for a compressed screen — is decompressed
 		// behind that header, exactly like the OCP and PKS branches below
 		// do; a bare LZW file has no header and starts at offset zero.
-		payload := inputData
-		if len(inputData) >= 128 && cpc.CheckAmsdos(inputData) {
-			payload = inputData[128:]
-			if verbose {
-				fmt.Println("AMSDOS header detected; decompressing the payload")
-			}
+		payload := screenPayload(inputData)
+		if verbose && len(payload) != len(inputData) {
+			fmt.Println("AMSDOS header detected; decompressing the payload")
 		}
 		outputSize, err = compressor.Depack(payload, 0, outputBuffer, compress.Standard)
 		if err != nil {
@@ -978,22 +994,16 @@ func runUnpack(cmd *cobra.Command, args []string) error {
 		}
 
 	case "ocp":
-		payload := inputData
-		if len(inputData) >= 128 && cpc.CheckAmsdos(inputData) {
-			payload = inputData[128:]
-		}
+		payload := screenPayload(inputData)
 		outputSize, err = compressor.Depack(payload, 0, outputBuffer, compress.MethodOCP)
 		if err != nil {
 			return fmt.Errorf("OCP decompression failed: %w", err)
 		}
 
 	case "pks", "pksl", "pks3", "pksp", "pkvl", "pkvp", "pkul", "pku3", "pkup":
-		payload := inputData
-		if len(inputData) >= 128 && cpc.CheckAmsdos(inputData) {
-			payload = inputData[128:]
-			if verbose {
-				fmt.Println("AMSDOS header detected; unpacking PKS payload")
-			}
+		payload := screenPayload(inputData)
+		if verbose && len(payload) != len(inputData) {
+			fmt.Println("AMSDOS header detected; unpacking PKS payload")
 		}
 		depacked := make([]byte, 0x20000)
 		var header *compress.PKSHeader
